@@ -1,0 +1,40 @@
+remote-cmd v4（Linux 端）使用说明
+=================================
+
+一、装什么
+  只要 Python 3.8+ 和 X11。不需要 pip 装任何东西。
+  可选：libXdamage（提速）、libXrandr（多屏）、libpulse（音频）。
+
+二、第一次跑
+  1) 确认有没有图形环境：echo $DISPLAY
+  2) 起服务端：python3 rdlink.py serve --port 7950 --token 自己起个口令
+  3) 起客户端：python3 gui_tk.py --port 7950 --token 同一个口令
+  4) 看到画面就成了。窗口里能点、能打字。
+
+三、只用标准 VNC 客户端（RealVNC / Remmina / TigerVNC）
+  python3 vnc_server.py --port 5901
+  然后在 VNC 客户端里连 127.0.0.1:5901，不用密码。
+  注意：默认只监听本机。要让别人连，加 --allow-nonlocal，会打告警，自己判断风险。
+
+四、传文件
+  python3 filex.py serve --port 7801 --token 口令 --root /tmp/share
+  python3 filex.py put --local ./a.bin --remote a.bin --token 口令
+  python3 filex.py get --remote a.bin --local ./out.bin --token 口令
+  断了重来加 --offset 字节数，会续传。传完自动比对 sha256。
+
+五、剪贴板
+  python3 clip.py set "文本"     # 这个进程要一直开着
+  python3 clip.py get
+
+六、自检（不接别人，自己验一遍）
+  python3 seal.py                 # 加密原语 RFC 向量
+  python3 rdlink.py selftest      # 桌面通道
+  python3 vnc_probe.py            # VNC 服务端协议（要先起 vnc_server.py）
+  python3 lease.py                # 多会话仲裁
+  python3 audio.py wavtest 任意.wav
+
+七、踩过的坑
+  - 抓屏的 prev 缓冲必须是 bytearray，bytes 写不进去。
+  - XDamage 必须 XFlush + XPending，只用 XEventsQueued 收不到事件。
+  - Tk 的 Label/Button 在某些 X 环境会直接 abort，GUI 全部画在 Canvas 上。
+  - 杀进程别用 pkill -f python3，会把自己也杀掉。
