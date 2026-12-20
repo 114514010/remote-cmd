@@ -1,1 +1,0 @@
-2026-12-20 19:20  third attempt: permissions write-all, push 失败就重 workflow（不再吞错）
