@@ -1,0 +1,37 @@
+remote-cmd windows 包
+=====================
+
+这个包里只有 Windows 后端 + 三端共用内核：
+  core/            framed.py（帧格式） seal.py（加密） rdlink.py（协议）
+                   filex.py lease.py gui_pro.py（图形客户端）
+  windows/         win_screen.py（GDI 抓屏） win_input.py（SendInput） win_agent.py
+没有 X11 后端，没有 Android 的东西。这一端不 import x11screen。
+v3 老通道（chancfg / mqtt_min）也不在包里，只在仓库 legacy/v3/。
+
+一、装什么
+  Windows 自带 python.org 的 Python 3.8+ 就够，不需要 pip 装任何包。
+  控制端 GUI 用 tkinter，官方安装包默认带。
+
+二、口令
+  Windows PowerShell：
+    '你的口令' | Out-File -NoNewline -Encoding ascii $env:USERPROFILE\.rc-token
+  （或者用 --token-stdin 从管道录入）
+
+三、先自检（不碰真桌面，验协议）
+  python win_agent.py selfcheck
+  它会用 FakeWinScreen 跑完握手、编码、注入回读，全过才算这一端链路正常。
+
+四、被控（让别的端看你这台）
+  python win_agent.py serve --port 7950 --token-file %USERPROFILE%\.rc-token --fps 30
+
+五、主控（你看别人）
+  python gui_pro.py --port 7950 --token-file %USERPROFILE%\.rc-token
+    F5 重画、F11 全屏、Esc 松开按键、画面区点击转发到远端。
+    --scale 1 强制原尺寸，不给就按屏幕自动缩。
+
+六、还没验证的地方（说清楚）
+  - GDI 抓屏、SendInput 注入只在代码层面正确，没在真 Windows 上跑过。
+    唯一的真实验证是 selfcheck（FakeWinScreen，在 Linux 上跑）。
+  - 高 DPI 屏可能要在 exe 属性里关掉缩放，否则坐标会偏。
+  - 以普通权限跑的程序，注入不到管理员窗口（UIPI 限制），这是系统行为，不是 bug。
+  - 多屏用 EnumDisplayMonitors 枚举，抓屏默认抓主屏。

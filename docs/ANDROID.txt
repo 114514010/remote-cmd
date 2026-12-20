@@ -1,0 +1,31 @@
+remote-cmd android 包
+=====================
+
+这个包里只有 Android 后端 + 三端共用内核：
+  core/            framed.py seal.py rdlink.py filex.py lease.py
+  android/         android_agent.py（被控 + 控制端命令行）
+没有 X11 / Windows 后端。Termux 里没有 Tk，所以不带图形客户端。
+v3 老通道（chancfg / mqtt_min）不在包里，只在仓库 legacy/v3/。
+
+一、装什么
+  Termux 里 pkg install python。不需要 pip 装包。
+  被控端要 root：安卓 8+ 的 screencap / input 需要 su 提权。
+
+二、检查环境
+  python3 android_agent.py check
+  它会逐项报：Termux / root(su) / screencap / input 有没有，以及能当被控还是只能当控制端。
+  注意：check 在“不能做被控端”的环境下**故意返回退出码 2**，那是如实汇报，不是报错。
+
+三、被控（需 root）
+  python3 android_agent.py serve --port 7950 --token-file ~/.rc-token --fps 30
+
+四、主控（任何 Android 都能跑）
+  python3 android_agent.py client --host 1.2.3.4 --port 7950 --token-file ~/.rc-token
+
+五、薄 APK 壳
+  见 android/README.md。思路是把 python 解释器和这几个 py 塞进 assets，
+  首启解到私有目录再起 Termux 式环境；只有 Java 片段和说明，没有构建产物。
+
+六、还没验证的地方
+  - 没在真机跑过。screencap 出来的 PNG 要解码（标准库 zlib 手解，见 _read）。
+  - 不同厂商 ROM 对 su 的限制不一样，check 通过不代表 serve 一定能拿到帧。
