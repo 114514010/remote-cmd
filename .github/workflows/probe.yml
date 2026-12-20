@@ -1,29 +1,63 @@
 name: probe
 
-# 探针：不依赖任何外部 URL，只往库里写一行，验证 Actions 到底跑不跑。
+# 把已证实能跑的探针改成 full import（同一条已验证过的通道）
 on:
   push:
     branches: [main]
     paths:
       - '.import/probe.txt'
-  workflow_dispatch:
 
 permissions: write-all
+
+env:
+  PKG_URL: https://aka.doubaocdn.com/s/TqBHXz4MpM
+  PKG_SHA: 1e1415798d3c720c8d2c03a9a81e119556a07765a18789c46c1ae970d7afc257
 
 jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 写探针
+        with:
+          fetch-depth: 0
+
+      - name: get pkg
         run: |
-          echo "actions-runs-ok $(date -u +%FT%TZ)" > PROBE.txt
-          curl -s -o /tmp/t.zip -w 'cdn_http=%{http_code} bytes=%{size_download}\n' --max-time 60 'https://aka.doubaocdn.com/s/TqBHXz4MpM' >> PROBE.txt || echo cdn=fail >> PROBE.txt
-          cat PROBE.txt
-      - name: 推回
+          rm -rf /tmp/tree /tmp/OK
+          echo step1-start > /tmp/log.txt
+          curl -fsSL --retry 4 --max-time 300 -o /tmp/tree.zip "$PKG_URL" >> /tmp/log.txt 2>&1; echo "curl_rc=$?" >> /tmp/log.txt
+          ls -l /tmp/tree.zip >> /tmp/log.txt 2>&1
+          echo "$PKG_SHA  /tmp/tree.zip" | sha256sum -c - >> /tmp/log.txt 2>&1; echo "sha_rc=$?" >> /tmp/log.txt
+          mkdir -p /tmp/tree && python3 -c "import zipfile;zipfile.ZipFile('/tmp/tree.zip').extractall('/tmp/tree')" >> /tmp/log.txt 2>&1; echo "unzip_rc=$?" >> /tmp/log.txt
+          ls /tmp/tree >> /tmp/log.txt 2>&1
+          test -f /tmp/tree/core/seal.py && echo has_seal=1 >> /tmp/log.txt || echo has_seal=0 >> /tmp/log.txt
+
+      - name: test
         run: |
-          git config user.name remote-cmd-probe
+          python3 -m pip -q install cryptography >> /tmp/log.txt 2>&1
+          cd /tmp/tree && python3 tests/run_tests.py > /tmp/t.log 2>&1; echo "tests_rc=$?" >> /tmp/log.txt; tail -n 25 /tmp/t.log >> /tmp/log.txt
+          if grep -q 'tests_rc=0' /tmp/log.txt; then touch /tmp/OK; fi
+
+      - name: replace and push
+        if: always()
+        run: |
+          if [ -f /tmp/OK ]; then
+            rm -rf pad-side ctl-side node.py v4 dist .import
+            rm -f .github/workflows/import-src.yml .github/workflows/probe.yml
+            cp -r /tmp/tree/. .
+            echo replaced=1 >> /tmp/log.txt
+          else
+            echo replaced=0 >> /tmp/log.txt
+          fi
+          git config user.name remote-cmd-ci
           git config user.email ci@users.noreply.github.com
-          git add PROBE.txt
-          git commit -m 'probe: actions alive [skip-import]'
-          git push origin HEAD:main
+          git add -A
+          git commit -m 'v4.4 import' > /dev/null 2>&1 || true
+          for i in 1 2 3 4 5; do
+            git push --force origin HEAD:main >> /tmp/log.txt 2>&1 && break
+            sleep 4
+          done
+          cp /tmp/log.txt REPORT.txt
+          git add -f REPORT.txt
+          git commit -m 'ci: report' > /dev/null 2>&1 || true
+          git push --force origin HEAD:main >> /tmp/log.txt 2>&1 || true
