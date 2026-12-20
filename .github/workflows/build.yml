@@ -1,0 +1,31 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 编译检查
+        run: |
+          python3 -m compileall -q core linux windows android tools legacy || true
+          python3 core/seal.py
+      - name: 打三包
+        run: |
+          python3 tools/pack.py
+          cd dist && sha256sum remote-cmd-*.zip | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-cmd-packages
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS

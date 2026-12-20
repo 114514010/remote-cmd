@@ -1,120 +1,138 @@
-# remote-cmd v4.3
+# remote-cmd v4.5
 
 三端（Windows / Linux / Android）远程控制：命令行 + 远程桌面互控。
-**每端一个包，包里只有自己的后端和共用内核，没有别的端的代码。**
+**每端一个包，包里只有自己的后端和共用内核。**
 
-## 下载
+这一版的重点不是加功能，是把审计提的问题**修掉、跑通、把源码放回 git**。
 
-| 包 | 大小 | 文件数 | md5 |
-|---|---|---|---|
-| [remote-cmd-linux.zip](https://aka.doubaocdn.com/s/hEuAlob20K) | 68,340 B | 22 | `fe5a41ff6eb68683e509c3b1329fcdb6` |
-| [remote-cmd-windows.zip](https://aka.doubaocdn.com/s/CRc19fIryk) | 41,313 B | 12 | `de5aab6a957bbe31adab83779d164232` |
-| [remote-cmd-android.zip](https://aka.doubaocdn.com/s/WOnz2FnIRI) | 33,738 B | 10 | `31348b519a42220ff2978e0cfee7508f` |
+## 仓库结构（源码在这里，不在 zip 里）
+
+```
+core/        framed.py   帧线格式 + PNG 编解码（零平台依赖）
+             seal.py      X25519 / ChaCha20-Poly1305 / HKDF / HMAC + ReplayGuard
+             rdlink.py    加密桌面协议
+             filex.py     加密文件传输      lease.py  多会话输入仲裁
+             gui_pro.py   图形客户端（三端通用，Tk）
+linux/       x11screen x11shm x11input x11monitors vnc_server vnc_client vnc_probe
+             clip audio memo_core rdself gui_tk keyrecv
+windows/     win_screen（GDI） win_input（SendInput） win_agent
+android/     android_agent
+docs/        LINUX.txt  WINDOWS.txt  ANDROID.txt
+tools/       pack.py       按端打 zip（CI 用同一份）
+legacy/v3/   v3 的 MQTT 命令行通道（chancfg / mqtt_min / seal / server / ctl / node），只读存档
+```
+
+`legacy/v3` 不再进任何一个包：只有 v3 通道用得到 `chancfg` / `mqtt_min`，
+以前它们被三个包各带一份，攻击面等于三包取并集。
+
+## 打包
 
 ```bash
-curl -sSL -o rc-linux.zip https://aka.doubaocdn.com/s/hEuAlob20K && unzip rc-linux.zip && cd rc-linux
-python3 rdlink.py serve --port 7950 --token 口令 --fps 30 --damage
+python3 tools/pack.py       # → dist/remote-cmd-{linux,windows,android}.zip + dist/run-*
+sha256sum dist/*.zip        # → dist/SHA256SUMS
 ```
 
-包内是平铺的，所有 `.py` 同一层，`python3 rdlink.py serve` 这类命令不用改。
-`README-LINUX.txt` / `README-WINDOWS.txt` / `README-ANDROID.txt` 各端单独一份。
+CI（`.github/workflows/build.yml`）在每次 push 时跑同一条命令，产物是 artifact `remote-cmd-packages`，
+里面就是三个 zip 和 `SHA256SUMS`。**校验和请从 Actions artifact 或本地自己跑一遍取，别只信 README 里的数字。**
 
-## 包结构
-
-```
-core/       framed.py   帧线格式 + PNG 编解码（不依赖任何平台）
-            seal.py      X25519 / ChaCha20-Poly1305 / HKDF / HMAC
-            rdlink.py    加密桌面协议
-            filex.py     加密文件传输
-            lease.py     多会话输入仲裁
-            gui_pro.py   图形客户端（三端通用，Tk）
-            chancfg.py / mqtt_min.py   v3 命令通道
-linux/      x11screen x11shm x11input x11monitors
-            vnc_server vnc_client vnc_probe  clip audio memo_core rdself gui_tk
-windows/    win_screen（GDI）  win_input（SendInput）  win_agent
-android/    android_agent
-```
-
-| 包 | 内容 |
-|---|---|
-| linux | core 8 + linux 14 |
-| windows | core 9 + windows 3（**不含 x11screen**）|
-| android | core 8 + android 2（**不含 x11screen / gui_pro**，Termux 没有 Tk）|
-
-## 为什么拆
-
-v4.2 之前是一个包：`win_agent.py` 和 `android_agent.py` 跟 `x11screen.py` 并排躺着，
-而且 `win_screen.frame()` 里写着 `import x11screen` —— **一个 Windows 文件 import X11 模块，
-只是为了拿一个 `encode_frame`**。改协议要动三处，发包要带全部代码。
-
-现在把帧格式抽成 `core/framed.py`：
-
-```python
-# 之前：win_screen.py
-import x11screen                       # ← Windows 端 import X11
-pkt = x11screen.encode_frame(...)
-
-# 现在：win_screen.py
-import framed                          # ← 平台无关
-pkt = framed.encode_frame(...)
-```
-
-`rdlink.py` 里的 X11 后端也改成可选导入：`except Exception: x11screen = None`，
-没注入后端时直接抛「这一端请用 screen= 注入本平台后端」，不再假装能用。
-
-## 验证记录（每包解压后直接跑）
-
-| 包 | 跑什么 | 结果 |
+| 包 | 文件数 | 内容 |
 |---|---|---|
-| linux | `rdlink.py selftest` | 握手 11 ms，XShm 抓屏，后端注入正常 |
-| linux | `gui_pro.py` 连服务端 | **30 fps / 11.9 KB/s**，画面完整 |
-| windows | `win_agent.py selfcheck` | BGRA→RGB 对；注入回读 `move / button` 全对；2 秒 16 帧 |
-| windows | `python -c "import gui_pro, framed, rdlink, win_agent"` | 干净，**没有 x11screen 也能跑** |
-| android | `android_agent.py check` | 如实报 Termux / su / screencap / input 全无，判「只能当控制端」 |
-| android | import 链 | 干净，无 x11screen |
+| linux | 20 | core 6 + linux 14（含 gui_pro / gui_tk / audio / memo_core）|
+| windows | 10 | core 6 + windows 3 + 说明（不含 x11screen）|
+| android | 8 | core 6 + android_agent + 说明（不含 x11screen / gui_pro）|
 
-## 实测数字（1920×1080，Xvfb）
+## 审计修复对照（R-1 … R-18 / RC-1 … RC-3）
+
+| 编号 | 问题 | 处置 |
+|---|---|---|
+| R-1 | v4 实码只在 zip 里，md5 不构成凭据 | **源码全量入库**（core/linux/windows/android），CI 出包 + SHA256SUMS |
+| R-2 | 口令走 argv，ps 可见 | `--token-file` / `--token-stdin`；`--token` 保留但启动时告警 |
+| R-3 | `_mask` 露 12/32 位 | 只露前 4 位，另给 `sha256:` 8 位指纹 |
+| R-4 | v3 三份文件两份副本 | 收进 `legacy/v3/` 单一副本 |
+| R-5 | X25519 不查全零共享值 | `x25519()` 出参全零直接抛（RFC 7748 §6.1），三处引用同一份 |
+| R-6 | TLS 默认 0 | 默认 `TLS=1`，端口跟到 8883 |
+| R-7 | MQTT 单包 256 MB | 降到 1 MB |
+| R-8 | STATIC_SK 明文存 | 保持 0600（已声明），`show` 不再露任何私钥前缀 |
+| R-9 | 重放表各调用方各管一份 | 下沉成 `seal.ReplayGuard`，server 改为 check/remember |
+| R-10 | 纯 Python 椭圆曲线慢 | 未改（可选，见下） |
+| R-11 | compat 只在首条告警 | **每条 v2 明文都告警**并带序号 |
+| R-12 | 话题名 8 位就算强 | 提到 16 位 + 字符类熵判定，`a/12345678` 被拒 |
+| R-13 | `_mask` 同源问题 | 一并改掉 |
+| R-14 | `ctl.py` 模块级 `sys.exit` | 加 `if __name__ == "__main__":` |
+| R-15 | 根目录 `node.py` 与 v4 结构不符 | 移进 `legacy/v3/` |
+| R-16 | 两份 README 重叠 | 删掉 `v4/README.md`，只留根这一份 + `docs/` 三份分端说明 |
+| R-17 | VNC 非本机绑定等于裸奔 | 非本机绑定**强制口令**（`--token-file`），本机绑定行为不变 |
+| R-18 | 三包都带 v3 通道，攻击面取并集 | `chancfg` / `mqtt_min` 移出 `core/`，只留在 legacy |
+| RC-1 | 进程重启后 5 分钟内可原样重放 | **重放表落盘**（`~/.config/remote-cmd/seen-<topic>.jsonl`，0600，启动载入 2×skew 内），实测重启后仍拦得住 |
+| RC-2 | `--compat` 下 v2 明文可执行 | 每条都告警；**兼容模式是临时的，用完立刻关** |
+| RC-3 | `ctl` 守卫 / `_mask` / 示例配对码 | 三条都改；文档里那枚 52 位配对码已作废，统一写 `<你的配对码>` |
+
+R-10（换 `cryptography`）没做：单次握手 ms 级够用，换库会引入第三方依赖，
+和“不装任何 pip 包”的设计冲突。真要批量文件同步时再单独评估。
+
+## 本轮额外修掉的一个真 bug（审计没有提到）
+
+`x11screen` / `x11input` 里一批吃 `Display*` 的函数（`XFlush` / `XSync` / `XPending` /
+`XNextEvent` / `XCloseDisplay`）没有声明 `argtypes`，ctypes 按默认 `c_int` 传参，
+**64 位指针被截成 32 位**，X 库解引用直接 SIGSEGV。表现为 `rdlink.py selftest`
+在 damage 抓屏阶段偶发退出码 139。修法：全部补 `argtypes` + 调一次 `XInitThreads()`。
+修复后 selftest 连续跑均为退出码 0。
+
+## 实测（1920×1080，Xvfb）
 
 | 项 | 结果 |
 |---|---|
-| gui_pro 端到端（1:1） | 30 fps / 8.8 KB/s |
-| gui_pro 端到端（1:2 动画桌面） | 29–30 fps / 10.9–12 KB/s |
+| rdlink 端到端（selftest，damage 抓屏） | 6.1 s / 98 帧 / 16.2 fps / 40.6 KB |
+| 加密握手 | 8–9 ms |
+| 注入回读 | move(321,234) → 光标 (321,234)，一致 |
+| 画面抽样比对 | 0 个采样点不一致 |
+| gui_pro 端到端（1:2 动画桌面） | 30 fps / 10.7 KB/s |
 | 静止帧 | 11 B / 0.00 ms |
-| 局部变化帧 | 517 B / 3.30 ms |
 | 首帧全量（510 块） | 34,156 B / 60.23 ms |
-| 旧路径 gui_tk（整屏 PNG） | 天花板 ≈12 fps |
-| VNC 服务端整屏 | 36 KB（8.3 MB 原始像素） |
-| VNC 客户端 | 20.2 fps / 90.4 KB/s |
 | 文件传输 | 720 KB/s，5 MB sha256 一致 |
-| 加密握手 | 9–11 ms |
 | 输入仲裁 | 8 会话 1600 次，20 ms 全落地，均分 200/200 |
+| v3 重放（重启后） | 拦住（RC-1） |
+| X25519 低阶点公钥 | 拒绝（R-5） |
+| 错口令 / 无口令 | 拒绝，不回任何画面（R-1x） |
 
-## 能力矩阵
+## 快速开始
 
-| 能力 | Linux | Windows | Android |
-|---|---|---|---|
-| 命令行互控（加密） | 实测 | 代码·selfcheck 通过 | 代码 |
-| 远程桌面（自有协议） | 实测 30 fps | 代码·未真机 | 代码·需 root |
-| 远程桌面（标准 VNC 服务端） | 实测 | — | — |
-| 远程桌面（标准 VNC 客户端） | 实测 20.2 fps | — | Termux 可用 |
-| 多显示器 | RandR 枚举 | EnumDisplayMonitors | 单屏 |
-| 文件传输 | 实测 720 KB/s | 同实现 | 同实现 |
-| 多人并发 + 输入仲裁 | 实测 | 同实现 | 同实现 |
-| 图形客户端 gui_pro | 实测 | 有（Tk，未真机） | 无 Tk |
+```bash
+# 口令别写进 argv
+printf '%s' '你的口令' > ~/.rc-token && chmod 600 ~/.rc-token
 
-## 安全模型
+python3 rdlink.py serve --port 7950 --fps 30 --damage --token-file ~/.rc-token
+python3 gui_pro.py --port 7950 --token-file ~/.rc-token
+python3 vnc_server.py --port 5901                 # 只绑本机；要外网请套 SSH 隧道
+```
 
-1. 口令 → HMAC 身份校验，错口令直接断，不泄漏信息。
-2. X25519 临时密钥，每次连接新密钥（前向保密），HKDF 派生会话密钥。
-3. ChaCha20-Poly1305 逐帧加密，两个方向独立 AAD，密文不能跨方向重放。
-4. VNC 兼容模式是明文（标准 RFB None 认证），默认只绑 127.0.0.1，绑 0.0.0.0 必须 `--allow-nonlocal` 并打告警。公网请套 SSH 隧道。
+各端细节见 `docs/LINUX.txt` / `docs/WINDOWS.txt` / `docs/ANDROID.txt`。
+
+## 三端自检（不装被控环境也能跑）
+
+```bash
+python3 rdlink.py selftest            # Linux：握手/注入/帧流/话审，退出码 0 = 全过
+python3 win_agent.py selfcheck        # Windows：BGRA 顺序 + 后端注入 + 协议互通
+python3 android_agent.py check        # Android：如实报 screencap/input/root 能力
+```
+`android_agent.py check` 在普通 Linux/未 root 机型上**故意返回 2**（如实表示“当前环境不能做被控端”），这是预期行为。
+
+## 安全模型（三层）
+
+1. **传输层**：TLS（v3）/ 会话密钥 AEAD（v4 `rdlink`），双方各自持有一份口令，不裸传。
+2. **身份层**：X25519 静态密钥交换 + 配对码 HMAC 校验，错一次就断，不回任何数据。
+3. **反重放/仲裁层**：`ReplayGuard` 落盘防重放；`lease` 多会话输入串行化；
+   非本机 VNC 绑定强制口令。
+
+口令不要走 argv（`ps` 可见）；文件权限 600；非本机 VNC 那层口令**只能挡误连和瞎扫，防不了嗅探**。
 
 ## 已知限制（不粉饰）
 
-- **Windows / Android 未在真机运行**。GDI 抓屏、SendInput 注入、`screencap` 提权都只在代码层面正确；`win_agent.py selfcheck` 在 Linux 上用 FakeWinScreen 跑通了整条链路（BGRA 顺序、后端注入、协议互通）。
-- **Wayland 抓不了**：纯 Wayland 必须走 xdg-desktop-portal ScreenCast + PipeWire，本仓库没实现；有 XWayland 时自动走 X11 路径。
-- **音频**：容器里没有 PulseAudio 服务，`audio.py devs` 如实报错；链路用 WAV 验过。
-- **VNC 服务端无密码**（标准库没 DES），靠绑定地址 + 隧道。
+- **Windows / Android 未在真机运行**。`win_agent.py selfcheck` 用 FakeWinScreen 在 Linux 上验了
+  BGRA 顺序、后端注入、协议互通；GDI 抓屏 / SendInput / `screencap` 提权只在代码层面正确。
+- **Wayland 抓不了**：纯 Wayland 需 portal ScreenCast + PipeWire，本仓库没实现；有 XWayland 走 X11。
+- **VNC 无认证**：标准 RFB 的 None 认证等于没有，所以默认只绑 127.0.0.1；非本机绑定强制口令。
+- **音频**：容器里没有 PulseAudio 服务，链路用 WAV 验过，缺硬件回放。
 
 ## 许可
 
