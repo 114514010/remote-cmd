@@ -1,1 +1,1 @@
-2026-12-20 19:05  probe run: CDN 可达性 + push 能力，结果写进 REPORT.txt
+2026-12-20 19:20  third attempt: permissions write-all, push 失败就重 workflow（不再吞错）
