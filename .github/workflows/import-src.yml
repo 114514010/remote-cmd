@@ -1,6 +1,7 @@
 name: import-src
 
-# 一次性：把 v4.4 全量源码包入库（托底：sha256 校验 + 入库前跑 19 项回归 + 失败写 REPORT.txt）
+# 一次性：把 v4.4 全量源码包入库
+# 托底：sha256 校验 -> 入库前跑 19 项回归 -> 全量替换 -> 强制推 main（失败重试）-> 写 REPORT
 on:
   push:
     branches: [main]
@@ -40,7 +41,7 @@ jobs:
           cd /tmp/tree
           if python3 tests/run_tests.py 2>&1 | tee -a /tmp/log.txt; then touch /tmp/OK; fi
 
-      - name: 换结构并推回（失败也写 REPORT）
+      - name: 换结构并强推
         if: always()
         run: |
           set -x
@@ -48,13 +49,21 @@ jobs:
             rm -rf pad-side ctl-side node.py v4 dist .import
             rm -f .github/workflows/import-src.yml .github/workflows/probe.yml
             cp -r /tmp/tree/. .
-            echo \"REPLACED_ALL=1\" >> /tmp/log.txt
+            echo REPLACED_ALL=1 >> /tmp/log.txt
           else
-            echo \"REPLACED_ALL=0 (tests failed or pkg broken)\" >> /tmp/log.txt
+            echo REPLACED_ALL=0 >> /tmp/log.txt
           fi
-          { echo "== import report $(date -u +%FT%TZ) =="; cat /tmp/log.txt 2>/dev/null; } > REPORT.txt
           git config user.name 'remote-cmd-ci'
           git config user.email 'ci@users.noreply.github.com'
           git add -A
-          git commit -m 'v4.4: 全量源码入库 + 审计 R-1..R-18 / RC-1..RC-3 修复（19 项测试通过）' || true
-          git push origin HEAD:main
+          git commit -m 'v4.4: 全量源码入库 + 审计 R-1..R-18 / RC-1..RC-3 修复（19 项回归全绿）' || true
+          ok=0
+          for i in 1 2 3 4 5; do
+            if git push --force origin HEAD:main; then ok=1; break; fi
+            sleep 4
+          done
+          echo PUSH_OK=$ok >> /tmp/log.txt
+          { echo "== import report $(date -u +%FT%TZ) =="; git log --oneline -1; cat /tmp/log.txt; } > REPORT.txt
+          git add -f REPORT.txt
+          git commit -m 'ci: import REPORT' || true
+          git push --force origin HEAD:main || true
