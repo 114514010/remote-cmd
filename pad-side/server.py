@@ -2,25 +2,29 @@
 # -*- coding: utf-8 -*-
 """server.py —— 设备端：订阅命令话题 → 解密 → bash -c 执行 → 加密回传
 
-首次启动会要求你填通道（broker / 两个话题 / 口令），生成一份本机密钥，存到
-~/.config/remote-cmd/chan.cfg（0600），之后每次启动直接读。
+v3.1：双栈。既能收 v3 加密命令，也能收 v2 明文命令（<TOKEN> <RID> <命令>），
+所以四端组合都能通：
+     v3 ctl ↔ v3 pad   全加密（推荐）
+     v3 ctl ↔ v2 pad   ctl 自动识别后降级
+     v2 ctl ↔ v3 pad   本文件兼容解析（COMPAT_V2=1 时）
+     v2 ctl ↔ v2 pad   旧版原样
+关掉兼容：COMPAT_V2=0 或启动加 --strict，此时只认 v3 加密报文。
 
     python3 server.py --setup   # 配置向导（改通道也用它，回车沿用原值）
     python3 server.py           # 没配置就当场问；配好就开跑
     setsid -f nohup python3 server.py >> server.log 2>&1 </dev/null
 
-收发的都是 seal.py 的封装：X25519 协商会话密钥 → ChaCha20-Poly1305 加密正文
-→ HMAC-SHA256(口令) 认证发送方。明文口令不出本机。
-
 安全边界（说实话的版本）：
-  * 能防：公共 broker 上有人订阅到你的话题，看到的是密文；没有口令发不出能通过
-    认证的命令；改任何一个字节都会被认证标签拒掉；旧消息重放会被时间戳和 RID 拦住。
-  * 不能防：本机被拿下（chan.cfg 里的私钥和口令都是明文文件）；已经拿到口令的
-    人（他能冒充控制端，口令泄露就只能换口令）。这台机器本身能执行任何命令，
-    所以它的账号权限就是命令的权限 —— 别拿 root 跑。
+  * v3 通道能防：公共 broker 上有人订阅到你的话题，看到的是密文；没有口令发不出能
+    通过认证的命令；改任何一个字节都会被认证标签拒掉；旧消息重放会被时间戳和 RID 拦住。
+  * 但开了 v2 兼容，v2 那条路就是明文的：只要有人拿到口令，命令正文对 broker 可见。
+    兼容是给"旧版还没升级"的过渡用的，升完就该 COMPAT_V2=0。
+  * 不能防：本机被拿下（chan.cfg 里的私钥和口令都是明文文件）；口令泄露。
+    这台机器能执行任何命令，所以它的账号权限就是命令的权限 —— 别拿 root 跑。
 """
 import fcntl
 import hashlib
+import hmac
 import os
 import queue
 import signal
@@ -99,10 +103,42 @@ def _clip(text, max_out):
     return mark + text[-max_out:]
 
 
+def parse_v2(raw, token):
+    """v2 明文：<TOKEN> <RID> <命令>。返回 (rid, cmd)，不对抛 ValueError。"""
+    parts = raw.split(" ", 2)
+    if len(parts) < 2:
+        raise ValueError("既不是 v3 封装，也不是 v2 明文格式")
+    got, rid = parts[0], parts[1]
+    cmd = parts[2].strip() if len(parts) > 2 else ""
+    if not (1 <= len(rid) <= 32) or not all(c in "0123456789abcdefABCDEF" for c in rid):
+        raise ValueError("v2 报文里 RID 不合法")
+    if not hmac.compare_digest(got, token):
+        raise ValueError("口令不符（PSK 认证失败）")
+    return rid, cmd
+
+
+def parse_incoming(raw, token, static_sk, skew, allow_v2):
+    """先按 v3 解，不行再按 v2 明文解。返回 (proto, rid, cmd, 会话密钥或 None)。"""
+    try:
+        rid, cmd, k = seal.open_cmd(token, static_sk, raw, max_skew=skew)
+        return "v3", rid, cmd, k
+    except ValueError as e3:
+        if not allow_v2:
+            raise
+        try:
+            rid, cmd = parse_v2(raw, token)
+        except ValueError:
+            raise e3          # 报 v3 的错更有信息量（通常是"不是 v3 命令封装"）
+        return "v2", rid, cmd, None
+
+
 def main():
     cfg, cfg_path = chancfg.load("pad")
     if "--setup" in sys.argv:
         return
+
+    strict = "--strict" in sys.argv
+    allow_v2 = (cfg.get("COMPAT_V2", "1") != "0") and not strict
 
     try:
         static_sk = bytes.fromhex(cfg["STATIC_SK"])
@@ -132,11 +168,17 @@ def main():
     log("启动 pid=%d %s:%d tls=%d auth=%s in=%s 超时=%ds 回传上限=%d 时间窗=%ds"
         % (os.getpid(), host, port, use_tls, "on" if user else "off",
            t_in, cmd_timeout, max_out, skew))
+    if allow_v2:
+        log("兼容模式：同时接受 v2 明文命令（COMPAT_V2=1）")
+        log("  ↑ v2 那条路是明文，口令对的人命令正文对 broker 可见；旧端升完请设 COMPAT_V2=0 或加 --strict")
+    else:
+        log("严格模式：只接受 v3 加密命令")
     if not use_tls:
         log("提示：TLS=0，正文已加密，但话题名和收发时间在网络上仍可见")
 
     client_id = "rc-%s" % hashlib.sha1(t_out.encode()).hexdigest()[:8]
     bad_token = bad_format = stale = 0
+    n_v2 = 0
     seen = {}                      # rid -> ts，挡重放
 
     state = {"worker": None, "rid": ""}
@@ -157,6 +199,7 @@ def main():
             worker = None
             rid = ""
             k = None
+            proto = "v3"
 
             while True:
                 # 先给已跑完的命令收尾，再收新命令：
@@ -170,11 +213,12 @@ def main():
                     state["worker"] = None
                     text = _clip(text, max_out)
                     try:
-                        c.publish(t_out, "@%s %s" % (rid, seal.seal_reply(token, k, text)), qos=1)
+                        body = seal.seal_reply(token, k, text) if proto == "v3" else text
+                        c.publish(t_out, "@%s %s" % (rid, body), qos=1)
                     except Exception as e:
                         log("回传失败", repr(e))
                         raise
-                    log("已回传 rid=%s %d 字符" % (rid, len(text)))
+                    log("已回传 rid=%s %d 字符（%s）" % (rid, len(text), proto))
 
                 # 有命令在跑时用短超时轮询：既能马上回“忙”，又能维持心跳
                 m = c.poll(0.3 if worker else 5.0)
@@ -186,7 +230,8 @@ def main():
 
                 raw = payload.decode("ascii", "replace").strip()
                 try:
-                    got_rid, cmd, k_new = seal.open_cmd(token, static_sk, raw, max_skew=skew)
+                    got_proto, got_rid, cmd, k_new = parse_incoming(
+                        raw, token, static_sk, skew, allow_v2)
                 except ValueError as e:
                     msg = str(e)
                     if "口令不符" in msg:
@@ -211,18 +256,24 @@ def main():
                     while len(seen) > SEEN_MAX:
                         seen.pop(next(iter(seen)))
 
+                if got_proto == "v2":
+                    n_v2 += 1
+                    if n_v2 == 1:
+                        log("收到 v2 明文命令 —— 这条链路是明文的，建议尽快升级控制端")
+
                 if not cmd.strip():
                     log("忽略空命令 rid=%s" % got_rid)
                 elif worker is not None:
-                    c.publish(t_out, "@%s %s" % (got_rid, seal.seal_reply(token, k_new, BUSY)), qos=1)
+                    body = seal.seal_reply(token, k_new, BUSY) if got_proto == "v3" else BUSY
+                    c.publish(t_out, "@%s %s" % (got_rid, body), qos=1)
                     log("忙，回绝 rid=%s" % got_rid)
                 else:
-                    rid, k = got_rid, k_new
+                    rid, k, proto = got_rid, k_new, got_proto
                     worker = threading.Thread(target=_runner,
                                               args=(cmd, cmd_timeout, outq), daemon=True)
                     worker.start()
                     state["worker"], state["rid"] = worker, rid
-                    log("执行 rid=%s %s" % (rid, _cmd_tag(cmd)))
+                    log("执行 rid=%s %s proto=%s" % (rid, _cmd_tag(cmd), proto))
         except Exception as e:
             log("连接异常", repr(e), "3 秒后重连")
             if state["worker"] is not None and state["worker"].is_alive():
