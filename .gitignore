@@ -1,0 +1,14 @@
+# 通道配置里有真口令与真话题，永远不要提交
+chan.cfg
+*.cfg
+!requirements.txt
+
+# 运行时产物
+server.log
+*.log
+__pycache__/
+*.pyc
+
+# 系统
+.DS_Store
+Thumbs.db
