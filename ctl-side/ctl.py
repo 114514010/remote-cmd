@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ctl.py —— 控制端：发一条命令、等回传、打印往返耗时
+"""ctl.py —— 控制端 v3.1：四端兼容
 
-    python3 ctl.py "uname -a"
-    python3 ctl.py "tail -5 /var/log/app.log" 120
-    python3 ctl.py --probe              # 只探活：发一条 true，看设备端在不在
-    python3 ctl.py --setup              # 配置向导（改通道、换设备都靠它）
-    python3 ctl.py --trust <配对码>     # 重新钉设备公钥（换设备时用）
-    python3 ctl.py --show               # 看当前配置（口令打码）
+    python3 ctl.py "uname -a"            # 自动：先试 v3 加密，不通再试 v2 明文
+    python3 ctl.py "cmd" 120             # 第二个参数是最多等几秒
+    python3 ctl.py --probe               # 探活（顺便确定对端版本）
+    python3 ctl.py --proto v3|v2|auto    # 指定 / 重新探测协议
+    python3 ctl.py --setup --trust --show
 
-命令在本地封装好才上线：临时 X25519 → 与设备静态公钥协商 → ChaCha20-Poly1305
-加密 → HMAC-SHA256(口令) 认证。broker 上只有密文，口令一个字节都不出去。
+v3 加密：临时 X25519 协商会话密钥 → ChaCha20-Poly1305 → HMAC 认证，口令不上线。
+v2 明文：<TOKEN> <RID> <命令>，只在对方是旧版时用（命令正文对 broker 可见）。
 
-发出前会核对设备公钥指纹。指纹不符就直接拒绝发送（除非你主动 --trust 换），
-这条是给「连到了假设备 / 设备被换掉 / 有人在中间转发」准备的。
+四端组合：
+    v3ctl↔v3pad  加密（推荐）
+    v3ctl↔v2pad  本文件探测后自动降级 v2
+    v2ctl↔v3pad  设备端兼容解析
+    v2ctl↔v2pad  旧版原样
 
-退出码：0 成功且 RC=0｜1 收到回传但 RC≠0｜2 超时｜3 设备端忙｜4 连接或协议错误
+退出码：0 成功且 RC=0｜1 收到回传但 RC≠0｜2 超时｜3 设备端忙｜4 连接/协议/未配对
 """
 import os
 import secrets
@@ -33,6 +35,8 @@ try:
 except ImportError as e:
     raise SystemExit("缺文件：%s —— ctl.py / mqtt_min.py / chancfg.py / seal.py 必须同目录" % e)
 
+DETECT_WAIT = 6.0
+
 
 def _progress(t0, wait, last):
     if not sys.stderr.isatty():
@@ -45,52 +49,127 @@ def _progress(t0, wait, last):
     return last
 
 
+def _peer(cfg):
+    try:
+        p = bytes.fromhex(cfg["PEER_PUB"])
+        return p if len(p) == 32 else None
+    except (KeyError, ValueError):
+        return None
+
+
+def send_and_wait(c, proto, token, peer_pub, t_in, t_out, cmd, wait):
+    """发一条、等回传。返回 (明文结果或 None, 往返秒数, 解密失败原因列表)。"""
+    rid = secrets.token_hex(4)
+    prefix = "@%s " % rid
+    if proto == "v3":
+        blob, sess = seal.seal_cmd(token, peer_pub, rid, cmd)
+    else:
+        blob, sess = "%s %s %s" % (token, rid, cmd), None
+
+    t0 = time.time()
+    c.publish(t_in, blob, qos=1)
+
+    got, last, bounce = None, 0.0, []
+    while time.time() - t0 < wait:
+        m = c.poll(timeout=1.0)
+        if m:
+            topic, payload = m
+            if topic != t_out:
+                continue
+            txt = payload.decode("ascii", "replace").strip()
+            if txt == "@@relay":
+                continue                        # 设备端上线通告
+            if not txt.startswith(prefix):
+                continue                        # 别的 ctl 的回传
+            body = txt[len(prefix):]
+            if proto == "v3":
+                try:
+                    got = seal.open_reply(token, sess, body)
+                except ValueError as e:
+                    bounce.append(str(e))
+                    continue
+            else:
+                got = body
+            break
+        last = _progress(t0, wait, last)
+    if sys.stderr.isatty() and last:
+        sys.stderr.write("\r" + " " * 40 + "\r")
+    return got, time.time() - t0, bounce
+
+
+def detect(c, cfg, token, peer_pub, t_in, t_out):
+    """探活 + 定版本：先 v3（有钉公钥才试），再 v2 明文。返回 'v3' / 'v2' / None。"""
+    if peer_pub:
+        if sys.stderr.isatty():
+            sys.stderr.write("[ctl] 试 v3 加密（设备指纹 %s）...\n" % seal.fingerprint(peer_pub))
+        got, el, _b = send_and_wait(c, "v3", token, peer_pub, t_in, t_out, "true", DETECT_WAIT)
+        if got is not None:
+            return "v3", el
+    if sys.stderr.isatty():
+        sys.stderr.write("[ctl] 试 v2 明文（对端可能是旧版）...\n")
+    got, el, _b = send_and_wait(c, "v2", token, None, t_in, t_out, "true", DETECT_WAIT)
+    if got is not None:
+        return "v2", el
+    return None, 0.0
+
+
 def main():
-    if "--show" in sys.argv:
+    args = sys.argv[1:]
+    if "--show" in args:
         chancfg.show()
         return 0
-    if "--trust" in sys.argv:
-        i = sys.argv.index("--trust")
-        if i + 1 >= len(sys.argv):
+    if "--trust" in args:
+        i = args.index("--trust")
+        if i + 1 >= len(args):
             raise SystemExit("用法: python3 ctl.py --trust <52 位配对码>")
         try:
-            chancfg.trust(sys.argv[i + 1])
+            chancfg.trust(args[i + 1])
         except ValueError as e:
             raise SystemExit("配对码不对：%s" % e)
         return 0
-    if "--setup" in sys.argv or "--reconfig" in sys.argv:
+    if "--setup" in args or "--reconfig" in args:
         chancfg.load("ctl")
         return 0
 
     cfg, cfg_path = chancfg.load("ctl")
-    try:
-        peer_pub = bytes.fromhex(cfg["PEER_PUB"])
-        if len(peer_pub) != 32:
-            raise ValueError
-    except (KeyError, ValueError):
-        print("[ctl] 还没钉住设备公钥，不能发命令。", file=sys.stderr)
-        print("[ctl] 去设备端跑一次 python3 server.py --setup，它最后会打印一串 52 位配对码；"
-              "把那串拿过来执行：", file=sys.stderr)
-        print("[ctl]     python3 ctl.py --trust <配对码>", file=sys.stderr)
-        return 4
+    token = cfg["TOKEN"]
+    peer_pub = _peer(cfg)
 
-    pos = [a for a in sys.argv[1:] if not a.startswith("--")]
-    probe = "--probe" in sys.argv
-    if probe:
-        cmd, wait = "true", 8.0
+    want = None
+    if "--proto" in args:
+        i = args.index("--proto")
+        v = args[i + 1] if i + 1 < len(args) else ""
+        if v not in ("v3", "v2", "auto"):
+            raise SystemExit("用法: python3 ctl.py --proto v3|v2|auto")
+        want = None if v == "auto" else v
+
+    pos, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "--proto":
+            i += 2          # 跳过 --proto 和它的值，值不能当成命令
+            continue
+        if a.startswith("--"):
+            i += 1
+            continue
+        pos.append(a)
+        i += 1
+    probe_only = "--probe" in args
+    if probe_only:
+        cmd, wait = "true", DETECT_WAIT
     else:
         if not pos:
-            raise SystemExit('用法: python3 ctl.py "<命令>" [等待秒数]  |  --probe | --show | --setup | --trust')
+            raise SystemExit('用法: python3 ctl.py "<命令>" [等待秒数]  |  --probe | --proto v3|v2|auto | --show | --setup | --trust')
         cmd = pos[0]
         wait = float(pos[1]) if len(pos) > 1 else float(cfg.get("CMD_TIMEOUT", "1800"))
 
+    proto = want or cfg.get("PROTO") or None
+    if proto == "v3" and not peer_pub:
+        print("[ctl] 指定了 v3，但还没钉住设备公钥。", file=sys.stderr)
+        print("[ctl] 去设备端 --setup 拿 52 位配对码，再 python3 ctl.py --trust <配对码>", file=sys.stderr)
+        return 4
+
     t_in, t_out = cfg["TOPIC_IN"], cfg["TOPIC_OUT"]
-    token = cfg["TOKEN"]
-    rid = secrets.token_hex(4)
-    prefix = "@%s " % rid
-
-    blob, sess = seal.seal_cmd(token, peer_pub, rid, cmd)
-
     c = mqtt_min.MQTT(cfg["HOST"], int(cfg["PORT"]), cfg["TLS"] == "1",
                       client_id="rcctl%s" % secrets.token_hex(4),
                       username=cfg.get("MQTT_USER") or None,
@@ -102,44 +181,47 @@ def main():
         print("[ctl] 连不上或订阅失败：%r" % (e,), file=sys.stderr)
         print("[ctl] 检查 broker 地址/端口/TLS、以及 broker 是否要用户名密码", file=sys.stderr)
         return 4
-    if sys.stderr.isatty():
-        sys.stderr.write("[ctl] 设备指纹 %s，已加密 %d 字节明文\n"
-                         % (seal.fingerprint(peer_pub), len(cmd.encode("utf-8"))))
 
-    t0 = time.time()
-    try:
-        c.publish(t_in, blob, qos=1)
-    except Exception as e:
-        print("[ctl] 发送失败：%r" % (e,), file=sys.stderr)
-        return 4
+    detected = False
+    if proto is None:
+        proto, el = detect(c, cfg, token, peer_pub, t_in, t_out)
+        detected = True
+        if proto is None:
+            c.close()
+            print("设备端无应答（v3 和 v2 都没回）", file=sys.stderr)
+            print("\n按顺序查：\n"
+                  "  1. 设备端进程在不在（tail server.log）\n"
+                  "  2. 两边 TOKEN / 两个话题 / broker 地址端口 TLS 是否一致\n"
+                  "  3. 设备端日志有没有「拒收（认证失败）」——有就是 TOKEN 不同\n"
+                  "  4. 设备端日志有没有「拒收（时间戳越界）」——两端时钟差超 5 分钟\n"
+                  "  5. 设备端是 v3 严格模式（COMPAT_V2=0）时只能走加密：先 --trust 配对", file=sys.stderr)
+            return 2
+        chancfg.set_proto(cfg_path, proto)
+        if sys.stderr.isatty():
+            sys.stderr.write("[ctl] 对端是 %s（往返 %.2fs），已记住；以后用 --proto auto 重新探测\n"
+                             % (proto, el))
+    elif "--proto" in args:
+        chancfg.set_proto(cfg_path, proto)
 
-    got, last, bounce = None, 0.0, []
-    while time.time() - t0 < wait:
-        m = c.poll(timeout=1.0)
-        if m:
-            topic, payload = m
-            if topic != t_out:
-                continue
-            txt = payload.decode("ascii", "replace").strip()
-            if txt == "@@relay":
-                continue                        # 设备端上线通告，不带内容
-            if not txt.startswith(prefix):
-                continue                        # 别的 ctl 的回传
-            try:
-                got = seal.open_reply(token, sess, txt[len(prefix):])
-            except ValueError as e:
-                bounce.append(str(e))
-                continue                        # 解不开/被改过，继续等真回传
-            break
-        last = _progress(t0, wait, last)
-    if sys.stderr.isatty() and last:
-        sys.stderr.write("\r" + " " * 40 + "\r")
-    c.close()
+    if proto == "v2":
+        print("[ctl] 注意：对端是 v2，这条链路是明文（口令和命令都可见），升完建议 --proto auto 重探",
+              file=sys.stderr)
+    elif sys.stderr.isatty():
+        sys.stderr.write("[ctl] v3 加密，设备指纹 %s\n" % seal.fingerprint(peer_pub))
 
-    elapsed = time.time() - t0
-    if probe:
-        print(("设备端在线（往返 %.2fs）" % elapsed) if got is not None else "设备端无应答")
+    if probe_only and detected:
+        c.close()                       # 探测那一条 true 就是探活结果
+        print("设备端在线（%s，往返 %.2fs）" % (proto, el))
+        return 0
+
+    if probe_only:
+        got, el, _b = send_and_wait(c, proto, token, peer_pub, t_in, t_out, "true", wait)
+        c.close()
+        print(("设备端在线（%s，往返 %.2fs）" % (proto, el)) if got is not None else "设备端无应答")
         return 0 if got is not None else 2
+
+    got, elapsed, bounce = send_and_wait(c, proto, token, peer_pub, t_in, t_out, cmd, wait)
+    c.close()
 
     if got is None:
         if bounce:
@@ -153,12 +235,12 @@ def main():
                   "  3. 设备端日志有没有「拒收（认证失败）」——有就是 TOKEN 不同\n"
                   "  4. 设备端日志有没有「拒收（时间戳越界）」——两端时钟差超过 5 分钟\n"
                   "  5. 设备端当时是否离线（离线期间的命令不补发，先 --probe 探活）\n"
-                  "  6. 你自己这台机器是不是换了设备端？--show 看对端指纹对不对")
-        print("\n[ctl] 往返 %.2fs" % elapsed)
+                  "  6. 是不是换了设备端？--proto auto 重新探测，或 --trust 重新配对")
+        print("\n[ctl] 往返 %.2fs（%s）" % (elapsed, proto))
         return 2
 
     print(got)
-    print("\n[ctl] 往返 %.2fs" % elapsed)
+    print("\n[ctl] 往返 %.2fs（%s）" % (elapsed, proto))
     if got.startswith("RC=busy"):
         return 3
     if got.startswith("RC=0"):
