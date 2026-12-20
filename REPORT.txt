@@ -1,0 +1,29 @@
+start 2026-12-20T11:09:25Z
+curl=ok
+-rw-r--r-- 1 runner runner 135752 Dec 20 11:09 /tmp/tree.zip
+/tmp/tree.zip: OK
+sha_rc=0
+n= 56
+CHANGELOG.md
+LICENSE
+README.md
+android
+core
+docs
+legacy
+linux
+tests
+tools
+wayland.py
+windows
+/tmp/tree/legacy/v3:
+README.md
+chancfg.py
+ctl.py
+mqtt_min.py
+seal.py
+server.py
+
+/tmp/tree/tests:
+live_replay.py
+run_tests.py
