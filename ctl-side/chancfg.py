@@ -34,7 +34,9 @@ PEER = ("PEER_PUB",)                         # 对端公钥，只有控制端需
 DEFAULTS = {"PORT": "1883", "TLS": "0", "CMD_TIMEOUT": "1800", "MAX_OUT": "3300"}
 BAD_TOPICS = {"cmd", "out", "test", "test/cmd", "test/out", "dev/cmd", "dev/out",
               "dev/test/cmd", "dev/test/out", "a/cmd", "a/out", "topic", "topics"}
-WRITE_ORDER = (FIELDS + LOCAL + ("MQTT_USER", "MQTT_PASS") + PEER
+# 双向节点（node.py）多出来的两个话题；单向端用不到，但写了也不能丢
+PEER_TOPICS = ("PEER_IN", "PEER_OUT")
+WRITE_ORDER = (FIELDS + LOCAL + ("MQTT_USER", "MQTT_PASS") + PEER + PEER_TOPICS
                + ("COMPAT_V2", "PROTO", "CMD_TIMEOUT", "MAX_OUT"))
 
 
@@ -114,7 +116,9 @@ def _write_private(p, text):
 
 def save(p, cfg):
     lines = ["# remote-cmd 通道配置，含私钥与口令：勿上传、勿截图、勿贴聊天记录\n"]
-    for k in WRITE_ORDER:
+    # 白名单按固定顺序写，便于人和 diff 看；白名单之外的自定义键也照写不丢
+    order = list(WRITE_ORDER) + sorted(k for k in cfg if k not in WRITE_ORDER)
+    for k in order:
         if k in cfg and cfg[k] != "":
             lines.append("%s=%s\n" % (k, cfg[k]))
     _write_private(p, "".join(lines))
