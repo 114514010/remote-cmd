@@ -2,8 +2,8 @@
 
     Windows:
         python win_agent.py check                 # 逐项自检：屏幕、输入、编码
-        python win_agent.py serve --port 7950 --token-file ~/.rc-token
-        python win_agent.py client --host 1.2.3.4 --port 7950 --token-file ~/.rc-token
+        python win_agent.py serve --port 7950 --token 口令
+        python win_agent.py client --host 1.2.3.4 --port 7950 --token 口令
 
     任何平台:
         python win_agent.py selfcheck             # 验 BGRA→RGB 转换 + 后端注入是否真能互通
@@ -11,8 +11,6 @@
 selfcheck 存在的理由：Windows 抓屏最容易错的是通道顺序（BGRA 写成 RGB，画面发蓝）。
 这段转换是纯 Python，能在 Linux 上直接验证；后端注入这条路也能在本机跑通，
 Windows 上就是换一个 backend 对象。
-
-selfcheck 的监听端口按 PID 取，不用固定 7971：固定端口撞上别的实例会装成"自检失败"。
 """
 import argparse
 import os
@@ -129,14 +127,13 @@ def selfcheck():
     print("== 2. 后端注入（DeskServer 传 screen/inp） ==")
     fs = FakeWinScreen()
     ni = NullInput()
-    port = 7900 + (os.getpid() % 90)      # 不用固定端口，避免撞已有实例
-    srv = rdlink.DeskServer("SELFCHECK", port=port, fps=15, screen=fs, inp=ni,
+    srv = rdlink.DeskServer("SELFCHECK", port=7971, fps=15, screen=fs, inp=ni,
                             use_damage=False, use_shm=False, verbose=False)
     import threading
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     time.sleep(1.2)
-    c = rdlink.DeskClient("SELFCHECK", "127.0.0.1", port)
+    c = rdlink.DeskClient("SELFCHECK", "127.0.0.1", 7971)
     meta = c.connect()
     print("握手 → 元信息 %dx%d 后端=%s" % (meta["w"], meta["h"], srv.backend))
     c.move(100, 150)
@@ -168,6 +165,10 @@ def cmd_check():
 
 
 def cmd_serve(a):
+    import notice
+    rc = notice.gate(a.port, a.notice, os.getpid())
+    if rc:
+        return rc
     import win_screen
     import win_input
     sc = win_screen.WinScreen(tile=a.tile)
@@ -191,12 +192,6 @@ def cmd_client(a):
     c.close()
 
 
-def _add_token_args(p):
-    p.add_argument("--token", default="", help="不推荐：会进 ps")
-    p.add_argument("--token-file", default="", help="从文件读口令（推荐，0600）")
-    p.add_argument("--token-stdin", action="store_true", help="从标准输入读口令")
-
-
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -205,25 +200,27 @@ def main():
     sp = sub.add_parser("serve")
     sp.add_argument("--port", type=int, default=7950)
     sp.add_argument("--bind", default="0.0.0.0")
-    _add_token_args(sp)
+    sp.add_argument("--token", default="")
+    sp.add_argument("--token-file", default="")
+    sp.add_argument("--token-stdin", action="store_true")
+    sp.add_argument("--notice", default="on", choices=["on", "off", "strict"])
     sp.add_argument("--fps", type=float, default=15)
     sp.add_argument("--quality", default="light")
     sp.add_argument("--tile", type=int, default=64)
     cp = sub.add_parser("client")
     cp.add_argument("--host", required=True)
     cp.add_argument("--port", type=int, default=7950)
-    _add_token_args(cp)
+    cp.add_argument("--token", default="")
+    cp.add_argument("--token-file", default="")
+    cp.add_argument("--token-stdin", action="store_true")
     cp.add_argument("--seconds", type=float, default=5)
     a = ap.parse_args()
+    if a.cmd in ("serve", "client"):
+        a.token = rdlink._resolve_token(a, ap)
     if a.cmd == "selfcheck":
         return selfcheck()
     if a.cmd == "check":
         return cmd_check()
-    if a.cmd in ("serve", "client"):
-        a.token = (open(os.path.expanduser(a.token_file)).readline().strip()
-                   if a.token_file else
-                   (sys.stdin.readline().strip() if a.token_stdin else
-                    (a.token or ap.error("没有口令：用 --token-file（推荐）"))))
     return cmd_serve(a) if a.cmd == "serve" else cmd_client(a)
 
 
