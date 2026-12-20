@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""server.py —— 设备端：订阅命令话题 → bash -c 执行 → 回传结果
+"""server.py —— 设备端：订阅命令话题 → 解密 → bash -c 执行 → 加密回传
 
-首次启动会要求你填通道（broker / 命令话题 / 回传话题 / 口令），存到
-~/.config/remote-cmd/chan.cfg，之后每次启动直接读，不再问。
+首次启动会要求你填通道（broker / 两个话题 / 口令），生成一份本机密钥，存到
+~/.config/remote-cmd/chan.cfg（0600），之后每次启动直接读。
 
-    python3 server.py --setup     # 进配置向导（改通道也用它，回车沿用原值）
-    python3 server.py             # 没配置就当场问；配好就开跑
+    python3 server.py --setup   # 配置向导（改通道也用它，回车沿用原值）
+    python3 server.py           # 没配置就当场问；配好就开跑
     setsid -f nohup python3 server.py >> server.log 2>&1 </dev/null
 
-协议：命令 = "<TOKEN> <RID> <命令>"，回传 = "@<RID> RC=... 输出"
-      RID 由控制端生成，用来把回传对上号；上线通告是 "@@relay ..."，不带 RID。
+收发的都是 seal.py 的封装：X25519 协商会话密钥 → ChaCha20-Poly1305 加密正文
+→ HMAC-SHA256(口令) 认证发送方。明文口令不出本机。
 
-安全模型：公共 broker 上任何人都能订阅，所以话题名含随机串是第一道门，
-"<TOKEN> <RID> <命令>" 的口令校验是第二道门（hmac.compare_digest），
-口令不对直接丢、不回任何东西，只计数。
+安全边界（说实话的版本）：
+  * 能防：公共 broker 上有人订阅到你的话题，看到的是密文；没有口令发不出能通过
+    认证的命令；改任何一个字节都会被认证标签拒掉；旧消息重放会被时间戳和 RID 拦住。
+  * 不能防：本机被拿下（chan.cfg 里的私钥和口令都是明文文件）；已经拿到口令的
+    人（他能冒充控制端，口令泄露就只能换口令）。这台机器本身能执行任何命令，
+    所以它的账号权限就是命令的权限 —— 别拿 root 跑。
 """
 import fcntl
 import hashlib
-import hmac
 import os
 import queue
 import signal
@@ -33,11 +35,13 @@ for _p in (HERE, os.path.expanduser("~")):
         sys.path.insert(0, _p)
 try:
     import chancfg
+    import seal
     from mqtt_min import MQTT
 except ImportError as e:
-    raise SystemExit("缺文件：%s —— server.py / mqtt_min.py / chancfg.py 必须在同一目录" % e)
+    raise SystemExit("缺文件：%s —— server.py / mqtt_min.py / chancfg.py / seal.py 必须同目录" % e)
 
 BUSY = "RC=busy 上一条命令还没跑完，本条未执行"
+SEEN_MAX = 512          # 记住最近多少个 RID 用来挡重放
 
 
 def log(*a):
@@ -88,40 +92,28 @@ def _runner(cmd, timeout, outq):
 
 
 def _clip(text, max_out):
-    """超长就砍，但砍了必须留痕，且标记放在最前面避免被自己裁掉。"""
+    """超长就砍，但砍了必须留痕，且标记放最前面，避免被自己裁掉。"""
     if len(text) <= max_out:
         return text
     mark = "...[输出已截断：共 %d 字符，仅保留末尾 %d 字符]\n" % (len(text), max_out)
     return mark + text[-max_out:]
 
 
-def parse(raw, token):
-    """返回 (状态, RID, 命令)。状态：ok / no-rid / bad-token / empty-cmd"""
-    if not raw:
-        return "no-rid", "", ""
-    parts = raw.split(" ", 2)
-    if len(parts) < 2:
-        return "no-rid", "", ""
-    got, rid = parts[0], parts[1]
-    cmd = parts[2].strip() if len(parts) > 2 else ""
-    if not (1 <= len(rid) <= 32) or not all(c in "0123456789abcdefABCDEF" for c in rid):
-        return "no-rid", "", ""
-    if not hmac.compare_digest(got, token):
-        return "bad-token", rid, ""
-    if not cmd:
-        return "empty-cmd", rid, ""
-    return "ok", rid, cmd
-
-
 def main():
-    cfg, cfg_path = chancfg.load()
+    cfg, cfg_path = chancfg.load("pad")
     if "--setup" in sys.argv:
         return
+
+    try:
+        static_sk = bytes.fromhex(cfg["STATIC_SK"])
+    except (KeyError, ValueError):
+        raise SystemExit("配置里的 STATIC_SK 缺失或损坏，跑一次 python3 server.py --setup 修复")
 
     host, port = cfg["HOST"], int(cfg["PORT"])
     use_tls = cfg["TLS"] == "1"
     t_in, t_out, token = cfg["TOPIC_IN"], cfg["TOPIC_OUT"], cfg["TOKEN"]
     cmd_timeout, max_out = int(cfg["CMD_TIMEOUT"]), int(cfg["MAX_OUT"])
+    skew = int(os.environ.get("RC_SKEW") or 300)
     user = cfg.get("MQTT_USER") or None
     passwd = cfg.get("MQTT_PASS") or None
     if len(token) < 16:
@@ -136,14 +128,16 @@ def main():
         return
 
     log("配置 %s" % cfg_path)
-    log("启动 pid=%d %s:%d tls=%d auth=%s in=%s 超时=%ds 回传上限=%d"
+    log("本机指纹 %s" % seal.fingerprint(seal.x25519_base(static_sk)))
+    log("启动 pid=%d %s:%d tls=%d auth=%s in=%s 超时=%ds 回传上限=%d 时间窗=%ds"
         % (os.getpid(), host, port, use_tls, "on" if user else "off",
-           t_in, cmd_timeout, max_out))
+           t_in, cmd_timeout, max_out, skew))
     if not use_tls:
-        log("警告：TLS=0，口令和命令在网络上明文传输")
+        log("提示：TLS=0，正文已加密，但话题名和收发时间在网络上仍可见")
+
     client_id = "rc-%s" % hashlib.sha1(t_out.encode()).hexdigest()[:8]
-    rejected_bad = 0
-    rejected_mal = 0
+    bad_token = bad_format = stale = 0
+    seen = {}                      # rid -> ts，挡重放
 
     state = {"worker": None, "rid": ""}
 
@@ -154,7 +148,7 @@ def main():
                      username=user, password=passwd, clean=True).connect(12)
             c.subscribe(t_in, qos=1)
             try:
-                c.publish(t_out, "@@relay 上线 %s pid=%d" % (time.strftime("%F %T"), os.getpid()))
+                c.publish(t_out, "@@relay")
             except Exception as e:
                 log("上线通告失败", repr(e))
             log("已连上，等待命令")
@@ -162,6 +156,7 @@ def main():
             outq = queue.Queue()
             worker = None
             rid = ""
+            k = None
 
             while True:
                 # 先给已跑完的命令收尾，再收新命令：
@@ -175,7 +170,7 @@ def main():
                     state["worker"] = None
                     text = _clip(text, max_out)
                     try:
-                        c.publish(t_out, "@%s %s" % (rid, text), qos=1)
+                        c.publish(t_out, "@%s %s" % (rid, seal.seal_reply(token, k, text)), qos=1)
                     except Exception as e:
                         log("回传失败", repr(e))
                         raise
@@ -183,29 +178,51 @@ def main():
 
                 # 有命令在跑时用短超时轮询：既能马上回“忙”，又能维持心跳
                 m = c.poll(0.3 if worker else 5.0)
-                if m:
-                    topic, payload = m
-                    if topic != t_in:
-                        continue
-                    st, got_rid, cmd = parse(payload.decode("utf-8", "replace").strip(), token)
-                    if st == "bad-token":
-                        rejected_bad += 1
-                        log("拒收（口令不符）累计 %d" % rejected_bad)
-                    elif st == "no-rid":
-                        rejected_mal += 1
-                        log("拒收（缺 RID / 格式不对）累计 %d" % rejected_mal)
-                    elif st == "empty-cmd":
-                        log("忽略空命令 rid=%s" % got_rid)
-                    elif worker is not None:
-                        c.publish(t_out, "@%s %s" % (got_rid, BUSY))
-                        log("忙，回绝 rid=%s" % got_rid)
+                if not m:
+                    continue
+                topic, payload = m
+                if topic != t_in:
+                    continue
+
+                raw = payload.decode("ascii", "replace").strip()
+                try:
+                    got_rid, cmd, k_new = seal.open_cmd(token, static_sk, raw, max_skew=skew)
+                except ValueError as e:
+                    msg = str(e)
+                    if "口令不符" in msg:
+                        bad_token += 1
+                        log("拒收（认证失败）累计 %d：%s" % (bad_token, msg))
+                    elif "时间戳" in msg:
+                        stale += 1
+                        log("拒收（时间戳越界）累计 %d —— 检查两端时钟" % stale)
                     else:
-                        rid = got_rid
-                        worker = threading.Thread(target=_runner,
-                                                  args=(cmd, cmd_timeout, outq), daemon=True)
-                        worker.start()
-                        state["worker"], state["rid"] = worker, rid
-                        log("执行 rid=%s %s" % (rid, _cmd_tag(cmd)))
+                        bad_format += 1
+                        log("拒收（格式/解密失败）累计 %d：%s" % (bad_format, msg))
+                    continue        # 一律不回任何东西：不给探测者反馈
+
+                now = time.time()
+                if got_rid in seen:
+                    log("拒收（重放）rid=%s" % got_rid)
+                    continue
+                seen[got_rid] = now
+                if len(seen) > SEEN_MAX:
+                    for r in [r for r, t in seen.items() if now - t > skew * 2]:
+                        seen.pop(r, None)
+                    while len(seen) > SEEN_MAX:
+                        seen.pop(next(iter(seen)))
+
+                if not cmd.strip():
+                    log("忽略空命令 rid=%s" % got_rid)
+                elif worker is not None:
+                    c.publish(t_out, "@%s %s" % (got_rid, seal.seal_reply(token, k_new, BUSY)), qos=1)
+                    log("忙，回绝 rid=%s" % got_rid)
+                else:
+                    rid, k = got_rid, k_new
+                    worker = threading.Thread(target=_runner,
+                                              args=(cmd, cmd_timeout, outq), daemon=True)
+                    worker.start()
+                    state["worker"], state["rid"] = worker, rid
+                    log("执行 rid=%s %s" % (rid, _cmd_tag(cmd)))
         except Exception as e:
             log("连接异常", repr(e), "3 秒后重连")
             if state["worker"] is not None and state["worker"].is_alive():
