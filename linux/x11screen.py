@@ -75,10 +75,20 @@ class XDamageNotifyEvent(ctypes.Structure):
 def _lib():
     for name in ("libX11.so.6", "libX11.so", "libX11.dylib"):
         try:
-            return ctypes.CDLL(name)
+            lib = ctypes.CDLL(name)
+            break
         except OSError:
             continue
-    raise ScreenError("找不到 libX11（X11 抓屏不可用）")
+    else:
+        raise ScreenError("找不到 libX11（X11 抓屏不可用）")
+    # 必须在任何 XOpenDisplay 之前：抓屏线程和输入注入线程各有自己的连接，
+    # 不声明线程安全的话 libX11 的全局状态会被踩，实测直接 SIGSEGV。
+    try:
+        lib.XInitThreads.restype = ctypes.c_int
+        lib.XInitThreads()
+    except AttributeError:
+        pass
+    return lib
 
 
 class X11Screen:
@@ -106,6 +116,21 @@ class X11Screen:
         disp = (display or os.environ.get("DISPLAY") or "").encode()
         if not disp:
             raise ScreenError("没有 DISPLAY（无头环境，Linux 桌面不可用）")
+        # 关键：所有吃 Display* 的函数都必须声明 argtypes，否则 ctypes 按默认
+        # c_int 传参，64 位指针会被截成 32 位，X 库解引用立刻 SIGSEGV。
+        for _fn, _at, _rt in (
+                ("XFlush", [ctypes.c_void_p], ctypes.c_int),
+                ("XSync", [ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
+                ("XPending", [ctypes.c_void_p], ctypes.c_int),
+                ("XNextEvent", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
+                ("XCloseDisplay", [ctypes.c_void_p], ctypes.c_int),
+                ("XDestroyImage", [ctypes.c_void_p], ctypes.c_int)):
+            try:
+                _f = getattr(L, _fn)
+                _f.argtypes = _at
+                _f.restype = _rt
+            except AttributeError:
+                pass
         self.dpy = L.XOpenDisplay(disp)
         if not self.dpy:
             raise ScreenError("连不上 X display %r" % disp.decode("utf-8", "replace"))
@@ -193,16 +218,12 @@ class X11Screen:
         D.XDamageSubtract.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
                                       ctypes.c_void_p, ctypes.c_void_p]
         D.XDamageDestroy.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        dmg = D.XDamageCreate(self.dpy, self.root, 1)  # NonEmpty
+        dmg = D.XDamageCreate(self.dpy, self.root, 1)  # DeltaRectangles
         if not dmg:
             return False
         self._dmg_lib = D
         self._dmg = dmg
         self.damage_event_base = evb.value
-        self.lib.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        # XPending 会先把输出缓冲 flush 掉再去读 socket，XEventsQueued(0) 只看本地队列，收不到新事件
-        self.lib.XPending.argtypes = [ctypes.c_void_p]
-        self.lib.XPending.restype = ctypes.c_int
         self.lib.XFlush(self.dpy)
         return True
 
