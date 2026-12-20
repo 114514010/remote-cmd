@@ -138,3 +138,27 @@ TOKEN 并两端一起改）。命令原文默认不进日志，要看就 RC_LOG_
 ★ 为什么不能自动加密：v2 的设备端没有解密代码，只会读明文格式。
   所以"对端是 v2 时也加密"这件事做不到，只能把对面升上来。
   默认不降级的目的很直接：宁可报错，也不要把 TOKEN 和命令裸发出去。
+
+
+八、双向互控（node.py）
+----------------------------------------------------------------
+只想发令，这个 ctl.py 就够了。
+
+想让两台机器互相控制（对方也能在你机器上跑命令），两端都换成同目录的 node.py：
+同一份配置里既有"我收命令"，也有"对方收命令"，所以不用换脚本。
+
+    我的两个话题（对方填成它的"对方话题"）：TOPIC_IN / TOPIC_OUT
+    对方的两个话题（照对方 --show 抄）：      PEER_IN  / PEER_OUT
+
+    A: TOPIC_IN=a/in  TOPIC_OUT=a/out  PEER_IN=b/in  PEER_OUT=b/out
+    B: TOPIC_IN=b/in  TOPIC_OUT=b/out  PEER_IN=a/in  PEER_OUT=a/out
+
+四个话题必须两两不同，否则会自己收自己的命令，启动时直接拒绝。
+
+    python3 node.py --setup              配置（问 9 项）
+    python3 node.py --serve              常驻，负责被控（发令时不用它也能用）
+    python3 node.py "cmd" [秒]           在对方机器上执行
+    python3 node.py --probe              探活
+    python3 node.py --trust <配对码>     重新钉对方公钥
+
+注意：node.py 是"两端互钉"，所以两台都要拿对方的配对码（ctl.py 只管自己钉别人）。
