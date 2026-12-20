@@ -25,6 +25,12 @@ class X11Input:
             self.T = ctypes.CDLL("libXtst.so.6")
         except OSError as e:
             raise InputError("缺少 libX11 / libXtst：%s" % e)
+        # 抓屏线程也在用 libX11，先声明线程安全再开连接
+        try:
+            self.X.XInitThreads.restype = ctypes.c_int
+            self.X.XInitThreads()
+        except AttributeError:
+            pass
         self.X.XOpenDisplay.restype = ctypes.c_void_p
         self.X.XOpenDisplay.argtypes = [ctypes.c_char_p]
         disp = (display or os.environ.get("DISPLAY") or "").encode()
@@ -41,6 +47,11 @@ class X11Input:
                                                 ctypes.c_int, ctypes.c_ulong]
         self.T.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint,
                                              ctypes.c_int, ctypes.c_ulong]
+        # 同 x11screen：吃 Display* 的函数一律声明，否则指针截断会 SIGSEGV
+        self.X.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self.X.XCloseDisplay.restype = ctypes.c_int
+        self.X.XFree.argtypes = [ctypes.c_void_p]
+        self.X.XFree.restype = ctypes.c_int
         self.X.XFlush.argtypes = [ctypes.c_void_p]
         self.X.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.X.XStringToKeysym.restype = ctypes.c_ulong
