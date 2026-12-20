@@ -1,1 +1,1 @@
-2026-12-20 18:58  retry import（上一版 checkout 是 detached HEAD，git push 无目标分支）
+2026-12-20 19:05  probe run: CDN 可达性 + push 能力，结果写进 REPORT.txt

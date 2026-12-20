@@ -1,13 +1,11 @@
 name: import-src
 
-# 一次性工作流：把源码树拉进仓库，让 v4 的实码真正进 git（审计 R-1）。
-# 拉完自己就变成幂等操作：trigger 文件被删，下次不会重复触发。
-
 on:
   push:
     branches: [main]
     paths:
       - '.import/**'
+      - '.github/workflows/import-src.yml'
 
 jobs:
   import:
@@ -20,27 +18,43 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: 拉源码树
+      - name: 探路（CDN 可达性 + 字节数，写进 REPORT）
         run: |
-          set -euo pipefail
-          curl -fsSL --retry 4 --retry-delay 3 --max-time 180 -o /tmp/tree.zip "https://aka.doubaocdn.com/s/g7e7VcA0VR"
-          ls -l /tmp/tree.zip
-          python3 -c "import zipfile;z=zipfile.ZipFile('/tmp/tree.zip');z.extractall('/tmp/tree');print(len(z.namelist()),'files')"
-          test -f /tmp/tree/core/seal.py
-          ls /tmp/tree
+          {
+            echo "whoami: $(git log -1 --format=%H)"
+            echo "curl: $(curl --version | head -1)"
+            code=$(curl -sSL -o /tmp/tree.zip -w '%{http_code}' --max-time 120 "https://aka.doubaocdn.com/s/g7e7VcA0VR" || echo CURLFAIL)
+            echo "http=$code"
+            ls -l /tmp/tree.zip || true
+            file /tmp/tree.zip || true
+          } > REPORT.txt 2>&1
+          cat REPORT.txt
+
+      - name: 解压（能解就解）
+        run: |
+          if python3 -c "import zipfile;z=zipfile.ZipFile('/tmp/tree.zip');z.extractall('/tmp/tree');print(len(z.namelist()),'files')" >> REPORT.txt 2>&1; then
+            echo "unzip=ok" >> REPORT.txt
+            ls /tmp/tree >> REPORT.txt
+          else
+            echo "unzip=fail" >> REPORT.txt
+          fi
+          cat REPORT.txt
 
       - name: 替换旧结构
         run: |
-          set -euo pipefail
-          rm -rf pad-side ctl-side node.py v4 dist .import
-          cp -r /tmp/tree/. .
-          ls
+          if [ -f /tmp/tree/core/seal.py ]; then
+            rm -rf pad-side ctl-side node.py v4 dist .import
+            cp -r /tmp/tree/. .
+            echo "replace=ok" >> REPORT.txt
+          else
+            echo "replace=skipped(no tree)" >> REPORT.txt
+          fi
 
-      - name: 提交并推回
+      - name: 提交并推回（成败都写 REPORT）
         run: |
-          set -euo pipefail
           git config user.name "remote-cmd-ci"
           git config user.email "ci@users.noreply.github.com"
           git add -A
-          git commit -m "v4.4: 全量源码入库 + 审计 R-1..R-18 / RC-1..RC-3 修复 [skip-import]"
-          git push origin HEAD:main
+          git commit -m "v4.4 import [$skip-import]" -m "$(cat REPORT.txt)" --allow-empty || echo "commit=nochange" >> REPORT.txt
+          if git push origin HEAD:main 2>> REPORT.txt; then echo "push=ok" >> REPORT.txt; else echo "push=fail" >> REPORT.txt; git commit --amend -m "v4.4 import [$skip-import]" -m "$(cat REPORT.txt)" || true; fi
+          cat REPORT.txt
