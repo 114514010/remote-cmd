@@ -6,13 +6,13 @@
   B) 当控制端（client）：不需要 root，Termux 里 python 直接看别人屏幕、发输入。
 
     python3 android_agent.py check                      # 自检：有没有 root / screencap / input
-    python3 android_agent.py serve --port 7950 --token-file ~/.rc-token
-    python3 android_agent.py client --host 1.2.3.4 --port 7950 --token-file ~/.rc-token
+    python3 android_agent.py serve --port 7950 --token 口令
+    python3 android_agent.py client --host 1.2.3.4 --port 7950 --token 口令
 
 已知限制（写明白，不藏着）：
   - `input text` 只送 ASCII，中文需要 ADBKeyboard 之类的输入法；
   - 抓屏走 root，Android 14+ 对 su 的限制更严，可能拿不到；
-  - 帧率受 screencap 启动开销限制（每次调用起一个进程），真机未验证。
+  - 帧率受 screencap 启动开销限制（每次调用起一个进程），实测本性机无法验证。
 """
 import argparse
 import os
@@ -185,6 +185,10 @@ def cmd_check():
 
 
 def cmd_serve(a):
+    import notice
+    rc = notice.gate(a.port, a.notice, os.getpid())
+    if rc:
+        return rc
     sc = AndroidScreen(tile=a.tile)
     ip = AndroidInput()
     print("[droid] 屏幕 %dx%d，抓屏 %s" % (sc.width, sc.height, sc.name), flush=True)
@@ -206,12 +210,6 @@ def cmd_client(a):
     c.close()
 
 
-def _add_token_args(p):
-    p.add_argument("--token", default="", help="不推荐：会进 ps")
-    p.add_argument("--token-file", default="", help="从文件读口令（推荐，0600）")
-    p.add_argument("--token-stdin", action="store_true", help="从标准输入读口令")
-
-
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -219,24 +217,24 @@ def main():
     sp = sub.add_parser("serve")
     sp.add_argument("--port", type=int, default=7950)
     sp.add_argument("--bind", default="0.0.0.0")
-    _add_token_args(sp)
+    sp.add_argument("--token", default="")
+    sp.add_argument("--token-file", default="")
+    sp.add_argument("--token-stdin", action="store_true")
+    sp.add_argument("--notice", default="on", choices=["on", "off", "strict"])
     sp.add_argument("--fps", type=float, default=5)
     sp.add_argument("--tile", type=int, default=64)
     cp = sub.add_parser("client")
     cp.add_argument("--host", required=True)
     cp.add_argument("--port", type=int, default=7950)
-    _add_token_args(cp)
+    cp.add_argument("--token", default="")
+    cp.add_argument("--token-file", default="")
+    cp.add_argument("--token-stdin", action="store_true")
     cp.add_argument("--seconds", type=float, default=5)
     a = ap.parse_args()
+    if a.cmd in ("serve", "client"):
+        a.token = rdlink._resolve_token(a, ap)
     if a.cmd == "check":
         return cmd_check()
-    if a.cmd in ("serve", "client"):
-        if a.token_file:
-            a.token = open(os.path.expanduser(a.token_file), "r", encoding="utf-8").read().strip()
-        elif a.token_stdin:
-            a.token = sys.stdin.readline().strip()
-        elif not a.token:
-            ap.error("没有口令：用 --token-file（推荐）或 --token-stdin")
     return cmd_serve(a) if a.cmd == "serve" else cmd_client(a)
 
 
