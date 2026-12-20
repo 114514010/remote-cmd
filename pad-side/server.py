@@ -2,13 +2,13 @@
 # -*- coding: utf-8 -*-
 """server.py —— 设备端：订阅命令话题 → 解密 → bash -c 执行 → 加密回传
 
-v3.1：双栈。既能收 v3 加密命令，也能收 v2 明文命令（<TOKEN> <RID> <命令>），
-所以四端组合都能通：
-     v3 ctl ↔ v3 pad   全加密（推荐）
-     v3 ctl ↔ v2 pad   ctl 自动识别后降级
-     v2 ctl ↔ v3 pad   本文件兼容解析（COMPAT_V2=1 时）
+v3.1：双栈。默认只认 v3 加密命令；要收 v2 明文必须显式开（--compat 或
+COMPAT_V2=1，安装向导里默认就是 0）。开了之后这几种组合能通：
+     v3 ctl ↔ v3 pad   全加密（默认，也是唯一推荐的状态）
+     v3 ctl ↔ v2 pad   ctl 探测后降级（需 ctl 加 --compat）
+     v2 ctl ↔ v3 pad   本文件兼容解析（需本端开兼容）
      v2 ctl ↔ v2 pad   旧版原样
-关掉兼容：COMPAT_V2=0 或启动加 --strict，此时只认 v3 加密报文。
+关掉兼容：默认就是关的；COMPAT_V2=0 或启动加 --strict 强制关。
 
     python3 server.py --setup   # 配置向导（改通道也用它，回车沿用原值）
     python3 server.py           # 没配置就当场问；配好就开跑
@@ -138,7 +138,9 @@ def main():
         return
 
     strict = "--strict" in sys.argv
-    allow_v2 = (cfg.get("COMPAT_V2", "1") != "0") and not strict
+    # 默认只认 v3 加密。要收 v2 明文必须显式开：--compat 或 COMPAT_V2=1
+    compat = ("--compat" in sys.argv) or (cfg.get("COMPAT_V2", "0") == "1")
+    allow_v2 = compat and not strict
 
     try:
         static_sk = bytes.fromhex(cfg["STATIC_SK"])
@@ -169,10 +171,10 @@ def main():
         % (os.getpid(), host, port, use_tls, "on" if user else "off",
            t_in, cmd_timeout, max_out, skew))
     if allow_v2:
-        log("兼容模式：同时接受 v2 明文命令（COMPAT_V2=1）")
-        log("  ↑ v2 那条路是明文，口令对的人命令正文对 broker 可见；旧端升完请设 COMPAT_V2=0 或加 --strict")
+        log("警告：兼容模式已开（--compat / COMPAT_V2=1），会收 v2 明文命令")
+        log("  ↑ v2 那条路是明文，命令正文和 TOKEN 对 broker 可见；只在旧控制端还没升级时临时开")
     else:
-        log("严格模式：只接受 v3 加密命令")
+        log("只接受 v3 加密命令（要临时兼容旧控制端：--compat 或 COMPAT_V2=1）")
     if not use_tls:
         log("提示：TLS=0，正文已加密，但话题名和收发时间在网络上仍可见")
 
