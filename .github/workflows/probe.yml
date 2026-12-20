@@ -1,0 +1,29 @@
+name: probe
+
+# 探针：不依赖任何外部 URL，只往库里写一行，验证 Actions 到底跑不跑。
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.import/probe.txt'
+  workflow_dispatch:
+
+permissions: write-all
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 写探针
+        run: |
+          echo "actions-runs-ok $(date -u +%FT%TZ)" > PROBE.txt
+          curl -s -o /tmp/t.zip -w 'cdn_http=%{http_code} bytes=%{size_download}\n' --max-time 60 'https://aka.doubaocdn.com/s/TqBHXz4MpM' >> PROBE.txt || echo cdn=fail >> PROBE.txt
+          cat PROBE.txt
+      - name: 推回
+        run: |
+          git config user.name remote-cmd-probe
+          git config user.email ci@users.noreply.github.com
+          git add PROBE.txt
+          git commit -m 'probe: actions alive [skip-import]'
+          git push origin HEAD:main
