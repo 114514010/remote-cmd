@@ -1,52 +1,54 @@
-remote-cmd v4 使用说明
-======================
+remote-cmd v4.2（Linux 实测 / Windows・Android 代码就绪）使用说明
+=================================
 
-一、Linux（已实测）
-  需要 Python 3.8+ 和 X11，不装任何 pip 包。
-  python3 wayland.py                    # 先看这是什么图形会话
-  python3 rdlink.py serve --port 7950 --token 口令 --fps 30 --damage --shm
-  python3 gui_tk.py --port 7950 --token 口令
-  python3 vnc_server.py --port 5901     # 标准 VNC 客户端直接连 127.0.0.1:5901
+一、装什么
+  只要 Python 3.8+ 和 X11。不需要 pip 装任何东西。
+  可选：libXdamage（提速）、libXrandr（多屏）、libpulse（音频）。
+
+二、第一次跑
+  1) 确认有没有图形环境：echo $DISPLAY
+  2) 起服务端：python3 rdlink.py serve --port 7950 --token 自己起个口令
+  3) 起客户端：python3 gui_pro.py --port 7950 --token 同一个口令
+     （gui_pro 是深色新版，块级增量渲染，静止几乎不吃 CPU；老版叫 gui_tk.py）
+  4) 看到画面就成了。窗口里能点、能打字。
+     快捷键：F5 重画、F11 全屏、Esc 松开按键。
+     画面按屏幕自动缩到 1/2 或 1/3，想看原尺寸加 --scale 1。
+
+三、只用标准 VNC 客户端（RealVNC / Remmina / TigerVNC）
+  python3 vnc_server.py --port 5901
+  然后在 VNC 客户端里连 127.0.0.1:5901，不用密码。
+  注意：默认只监听本机。要让别人连，加 --allow-nonlocal，会打告警，自己判断风险。
+
+四、传文件
   python3 filex.py serve --port 7801 --token 口令 --root /tmp/share
+  python3 filex.py put --local ./a.bin --remote a.bin --token 口令
+  python3 filex.py get --remote a.bin --local ./out.bin --token 口令
+  断了重来加 --offset 字节数，会续传。传完自动比对 sha256。
+
+五、剪贴板
+  python3 clip.py set "文本"     # 这个进程要一直开着
   python3 clip.py get
-  python3 audio.py devs
-  python3 lease.py
 
-二、Windows（代码已备，未在真机验证）
-  需要 Python 3.8+（不要用 Windows Store 版，路径会怪）。
-  python win_agent.py check             # 真抓一帧、真移一次鼠标
-  python win_agent.py serve --port 7950 --token 口令
-  注意：
-    - 抓屏用 GDI BitBlt + CAPTUREBLT，DPI 已设 aware，125% 缩放不会抓成缩略图；
-    - 注入走 SendInput，UIPI 保护下控不了提权窗口，要控就同权限跑；
-    - 多显示器抓的是虚拟桌面整体，用 win_screen.WinScreen().monitors() 看各屏矩形。
-
-三、Android
-  A) 当控制端（不需要 root，立刻能用）
-     pkg install python
-     python3 rdlink.py client --host 1.2.3.4 --port 7950 --token 口令
-     python3 vnc_client.py --host 1.2.3.4 --port 5900 --seconds 5
-  B) 当被控端（需要 root）
-     su -c "python3 android_agent.py serve --port 7950 --token 口令"
-     抓屏 su -c screencap（raw 帧），注入 su -c input tap/swipe/text
-     限制：input text 只支持 ASCII；screencap 每帧起进程，约 3-6 fps。
-  C) 嵌薄 APK 壳（无 root）
-     见 src/android/README.md，APK 只做 MediaProjection 授权 + 往本地 socket 送帧，
-     加密和协议全在 Python 侧。本仓库不含 APK（本机没有 Android SDK）。
-
-四、自检
+六、自检（不接别人，自己验一遍）
   python3 seal.py                 # 加密原语 RFC 向量
   python3 rdlink.py selftest      # 桌面通道
-  python3 x11shm.py bench         # XShm vs XGetImage
-  python3 vnc_probe.py            # VNC 服务端协议（先起 vnc_server.py）
-  python3 vnc_client.py --seconds 3   # VNC 客户端
+  python3 vnc_probe.py            # VNC 服务端协议（要先起 vnc_server.py）
   python3 lease.py                # 多会话仲裁
   python3 audio.py wavtest 任意.wav
-  python win_agent.py selfcheck   # Windows 后端注入（在 Linux 也能跑）
 
-五、踩过的坑
-  - 抓屏 prev 缓冲必须是 bytearray，bytes 写不进去。
-  - XDamage 必须 XFlush + XPending，XEventsQueued 收不到。
-  - Tk 的 Label/Button 在某些 X 环境直接 abort，GUI 全部 Canvas 自绘。
-  - VNC 的 SetEncodings 有 1 字节 padding，KeyEvent 是 type+down+2pad+4keysym。
-  - 杀进程别用 pkill -f python3。
+七、Windows / Android
+  Windows：python win_agent.py serve --port 7950 --token 口令 --fps 30
+           先跑 python win_agent.py selfcheck 验协议链路（Linux 上也能跑）
+  Android：python3 android_agent.py serve --port 7950 --token 口令（需 root）
+  这两端没在真机上跑过，只做到「代码正确 + 协议链路通」，自己上机先 selfcheck。
+
+八、延迟相关
+  静止画面服务端直接返 11 字节，不动 CPU；动一块只压那一块。
+  服务端和客户端都开了 TCP_NODELAY，小帧不会被 Nagle 攒着。
+  1920x1080 实测：静止 30 fps / 8.8 KB/s。
+
+九、踩过的坑
+  - 抓屏的 prev 缓冲必须是 bytearray，bytes 写不进去。
+  - XDamage 必须 XFlush + XPending，只用 XEventsQueued 收不到事件。
+  - Tk 的 Label/Button 在某些 X 环境会直接 abort，GUI 全部画在 Canvas 上。
+  - 杀进程别用 pkill -f python3，会把自己也杀掉。
