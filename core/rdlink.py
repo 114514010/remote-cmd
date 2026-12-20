@@ -5,18 +5,18 @@
     明文首字节是类型：
         C→S  0x10 鼠标移动(x,y u16)  0x11 按键(btn,down)  0x12 键盘(down,len,keysym)
              0x13 滚轮(i16)         0x04 请求全量帧
-        S→C  0x01 元信息(json)       0x02 帧(framed 包)  0x03 心跳
+        S→C  0x01 元信息(json)       0x02 帧(x11screen 包)  0x03 心跳
 
 握手：
     C→S  b"RC4H" + eph(32) + HMAC(psk, 前面)
     S→C  b"RC4K" + eph(32) + HMAC(psk, 前面 + 客户端 eph)
     会话密钥 K = HKDF(X25519(eph_c, eph_s), salt=eph_c+eph_s, info="rc4-desktop")
-    aad 分方向（rc4d-c2s / rc4d-s2c），防跨方向重放
-PSK 就是通道口令；没有 PSK 谁也别想握手。
+    aad 分方向（rc4d-c2s / rc4d-s2c），防跟方向重放
+PSK 就是通道口令（chan.cfg 的 TOKEN）；没有 PSK 谁也别想握手。
 
-用法（口令走文件，不进 argv —— 审计 R-2）：
-    python3 rdlink.py serve  --port 7901 --token-file ~/.rc-token [--fps 30] [--damage]
-    python3 rdlink.py client --host 1.2.3.4 --port 7901 --token-file ~/.rc-token --png out.png
+用法：
+    python3 rdlink.py serve  --port 7901 --token <口令> [--fps 8]
+    python3 rdlink.py client --host 1.2.3.4 --port 7901 --token <口令> --png out.png
     python3 rdlink.py selftest
 """
 import argparse
@@ -482,6 +482,8 @@ def main():
     s1.add_argument("--no-damage", dest="damage", action="store_false")
     s1.add_argument("--shm", dest="shm", action="store_true", default=True)
     s1.add_argument("--no-shm", dest="shm", action="store_false")
+    s1.add_argument("--notice", default="on", choices=["on", "off", "strict"],
+                    help="on=必须弹提示(默认) off=允许静默 strict=弹不出就退出")
     s2 = sub.add_parser("client")
     s2.add_argument("--host", default="127.0.0.1")
     s2.add_argument("--port", type=int, default=7901)
@@ -498,6 +500,10 @@ def main():
     if a.mode in ("serve", "client"):     # selftest 自己造口令，不该要 --token
         a.token = _resolve_token(a, ap)
     if a.mode == "serve":
+        import notice
+        rc = notice.gate(a.port, a.notice, os.getpid())
+        if rc:
+            return rc
         DeskServer(a.token, bind=a.bind, port=a.port, fps=a.fps,
                    quality=a.quality, tile=a.tile,
                    use_damage=a.damage, use_shm=a.shm).serve_forever()
