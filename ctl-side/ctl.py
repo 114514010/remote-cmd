@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ctl.py —— 控制端 v3.1：四端兼容
+"""ctl.py —— 控制端 v3.1：默认只走加密
 
-    python3 ctl.py "uname -a"            # 自动：先试 v3 加密，不通再试 v2 明文
+    python3 ctl.py "uname -a"            # 默认：只发 v3 加密，对端不是 v3 就报错不降级
     python3 ctl.py "cmd" 120             # 第二个参数是最多等几秒
-    python3 ctl.py --probe               # 探活（顺便确定对端版本）
+    python3 ctl.py --probe               # 探活（只探加密，顺便确认对端是 v3）
     python3 ctl.py --proto v3|v2|auto    # 指定 / 重新探测协议
     python3 ctl.py --setup --trust --show
 
 v3 加密：临时 X25519 协商会话密钥 → ChaCha20-Poly1305 → HMAC 认证，口令不上线。
-v2 明文：<TOKEN> <RID> <命令>，只在对方是旧版时用（命令正文对 broker 可见）。
+v2 明文：<TOKEN> <RID> <命令>，只在 --compat（或 --proto v2）时才会走，默认禁止。
 
-四端组合：
-    v3ctl↔v3pad  加密（推荐）
-    v3ctl↔v2pad  本文件探测后自动降级 v2
-    v2ctl↔v3pad  设备端兼容解析
-    v2ctl↔v2pad  旧版原样
+四端组合（默认只有第一行能通）：
+    v3ctl↔v3pad  加密 —— 默认状态，唯一推荐
+    v3ctl↔v2pad  需 ctl 加 --compat，降级成明文
+    v2ctl↔v3pad  需设备端开兼容（COMPAT_V2=1 / --compat）
+    v2ctl↔v2pad  旧版原样（明文）
 
 退出码：0 成功且 RC=0｜1 收到回传但 RC≠0｜2 超时｜3 设备端忙｜4 连接/协议/未配对
 """
@@ -97,14 +97,17 @@ def send_and_wait(c, proto, token, peer_pub, t_in, t_out, cmd, wait):
     return got, time.time() - t0, bounce
 
 
-def detect(c, cfg, token, peer_pub, t_in, t_out):
-    """探活 + 定版本：先 v3（有钉公钥才试），再 v2 明文。返回 'v3' / 'v2' / None。"""
+def detect(c, cfg, token, peer_pub, t_in, t_out, allow_v2=False):
+    """探活 + 定版本：默认只试 v3 加密；allow_v2 时才退一步试 v2 明文。
+    返回 ('v3'|'v2'|None, 往返秒数)。"""
     if peer_pub:
         if sys.stderr.isatty():
             sys.stderr.write("[ctl] 试 v3 加密（设备指纹 %s）...\n" % seal.fingerprint(peer_pub))
         got, el, _b = send_and_wait(c, "v3", token, peer_pub, t_in, t_out, "true", DETECT_WAIT)
         if got is not None:
             return "v3", el
+    if not allow_v2:
+        return None, 0.0
     if sys.stderr.isatty():
         sys.stderr.write("[ctl] 试 v2 明文（对端可能是旧版）...\n")
     got, el, _b = send_and_wait(c, "v2", token, None, t_in, t_out, "true", DETECT_WAIT)
@@ -155,6 +158,8 @@ def main():
         pos.append(a)
         i += 1
     probe_only = "--probe" in args
+    # 默认不允许往明文走。要看懂旧版设备端，必须显式加 --compat（或 --proto v2）
+    compat = ("--compat" in args) or (want == "v2")
     if probe_only:
         cmd, wait = "true", DETECT_WAIT
     else:
@@ -167,6 +172,11 @@ def main():
     if proto == "v3" and not peer_pub:
         print("[ctl] 指定了 v3，但还没钉住设备公钥。", file=sys.stderr)
         print("[ctl] 去设备端 --setup 拿 52 位配对码，再 python3 ctl.py --trust <配对码>", file=sys.stderr)
+        return 4
+    if proto is None and not peer_pub and not compat:
+        print("[ctl] 还没钉住设备公钥，没法发加密命令。", file=sys.stderr)
+        print("[ctl] 先去设备端 --setup 拿 52 位配对码：python3 ctl.py --trust <配对码>", file=sys.stderr)
+        print("[ctl] （只有在对方还是旧版 v2、且你接受明文的情况下，才用 --compat）", file=sys.stderr)
         return 4
 
     t_in, t_out = cfg["TOPIC_IN"], cfg["TOPIC_OUT"]
@@ -184,17 +194,17 @@ def main():
 
     detected = False
     if proto is None:
-        proto, el = detect(c, cfg, token, peer_pub, t_in, t_out)
+        proto, el = detect(c, cfg, token, peer_pub, t_in, t_out, allow_v2=compat)
         detected = True
         if proto is None:
             c.close()
-            print("设备端无应答（v3 和 v2 都没回）", file=sys.stderr)
-            print("\n按顺序查：\n"
-                  "  1. 设备端进程在不在（tail server.log）\n"
-                  "  2. 两边 TOKEN / 两个话题 / broker 地址端口 TLS 是否一致\n"
-                  "  3. 设备端日志有没有「拒收（认证失败）」——有就是 TOKEN 不同\n"
-                  "  4. 设备端日志有没有「拒收（时间戳越界）」——两端时钟差超 5 分钟\n"
-                  "  5. 设备端是 v3 严格模式（COMPAT_V2=0）时只能走加密：先 --trust 配对", file=sys.stderr)
+            print("设备端没有响应加密探测（v3）。", file=sys.stderr)
+            print("\n两种可能：\n"
+                  "  1. 链路本身不通 —— tail 设备端 server.log，看有没有「执行 rid=...」；\n"
+                  "     再对一遍 TOKEN / 两个话题 / broker 地址端口 TLS / 两端时钟（±300s）\n"
+                  "  2. 对方还是旧版 v2（只会明文）—— 那就升它；实在要临时通，\n"
+                  "     控制端加 --compat、设备端也开兼容（COMPAT_V2=1 或 --compat），\n"
+                  "     但那条路是明文的，命令和 TOKEN 都会被 broker 看到", file=sys.stderr)
             return 2
         chancfg.set_proto(cfg_path, proto)
         if sys.stderr.isatty():
