@@ -1,0 +1,40 @@
+name: import-src
+
+# 一次性工作流：把源码树拉进仓库，让 v4 的实码真正进 git（审计 R-1）。
+# 拉完自己就变成幂等操作：trigger 文件被删，下次不会重复触发。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.import/**'
+
+jobs:
+  import:
+    if: "!contains(github.event.head_commit.message, '[skip-import]')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 拉源码树
+        run: |
+          curl -sSL --retry 3 --max-time 180 -o /tmp/tree.zip "https://aka.doubaocdn.com/s/g7e7VcA0VR"
+          ls -l /tmp/tree.zip
+          unzip -q /tmp/tree.zip -d /tmp/tree
+          ls /tmp/tree
+
+      - name: 替换旧结构
+        run: |
+          rm -rf pad-side ctl-side node.py v4 dist
+          cp -r /tmp/tree/* .
+          rm -rf .import
+
+      - name: 提交
+        run: |
+          git config user.name "remote-cmd-ci"
+          git config user.email "ci@users.noreply.github.com"
+          git add -A
+          git commit -m "v4.4: 全量源码入库 + 审计 R-1..R-18 / RC-1..RC-3 修复 [skip-import]"
+          git push
