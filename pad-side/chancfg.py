@@ -34,7 +34,8 @@ PEER = ("PEER_PUB",)                         # 对端公钥，只有控制端需
 DEFAULTS = {"PORT": "1883", "TLS": "0", "CMD_TIMEOUT": "1800", "MAX_OUT": "3300"}
 BAD_TOPICS = {"cmd", "out", "test", "test/cmd", "test/out", "dev/cmd", "dev/out",
               "dev/test/cmd", "dev/test/out", "a/cmd", "a/out", "topic", "topics"}
-WRITE_ORDER = FIELDS + LOCAL + ("MQTT_USER", "MQTT_PASS") + PEER + ("CMD_TIMEOUT", "MAX_OUT")
+WRITE_ORDER = (FIELDS + LOCAL + ("MQTT_USER", "MQTT_PASS") + PEER
+               + ("COMPAT_V2", "PROTO", "CMD_TIMEOUT", "MAX_OUT"))
 
 
 def path():
@@ -193,6 +194,13 @@ def wizard(p, role):
     cfg, sk = ensure_keypair(p, cfg)
     own_pub = seal.x25519_base(sk)
 
+    if role == "pad":
+        print("\n是否兼容旧版 v2 的明文命令？")
+        print("  1 = 四端都能通，但 v2 那条路是明文（命令正文对 broker 可见）")
+        print("  0 = 只认 v3 加密，旧版 ctl 发不进来（更安全，建议旧端升完再改 0）")
+        v = _ask("兼容 v2 明文命令（1/0）", cur.get("COMPAT_V2", "1"))
+        cfg["COMPAT_V2"] = "0" if v.strip() == "0" else "1"
+
     if role == "ctl":
         print("\n钉住设备端公钥（防止连到假设备）。设备端 --setup 结束时会打印一串 52 位配对码。")
         got = _ask("粘贴设备端配对码（回车＝先跳过，之后用 --trust 补）",
@@ -218,7 +226,7 @@ def wizard(p, role):
     if cfg.get("PEER_PUB"):
         print("对端指纹   %s（已钉住）" % seal.fingerprint(bytes.fromhex(cfg["PEER_PUB"])))
     else:
-        print("对端指纹   未钉住（发命令会被拒绝，等拿到设备端配对码再 --trust）")
+        print("对端指纹   未钉住（v3 发不出去，用 --trust <配对码> 补；只跑 v2 可以不钉）")
 
     if role == "pad":
         print("\n把这串配对码抄给控制端，在它 --setup 时粘贴（或在它上面 --trust）：\n")
@@ -248,6 +256,13 @@ def trust(code):
         print("如果不是你主动换了设备，就该怀疑中间人了。")
     else:
         print("已钉住设备指纹 %s" % seal.fingerprint(peer))
+
+
+def set_proto(p, proto):
+    """记住对端版本（v2 / v3），免得每条命令都重新探测。"""
+    cfg = read(p)
+    cfg["PROTO"] = proto
+    save(p, cfg)
 
 
 def guess_role():
@@ -311,7 +326,10 @@ def show():
         except ValueError:
             pass
     else:
-        print("%-12s 未钉住（发命令会被拒绝，用 --trust <配对码> 补）" % "对端指纹")
+        print("%-12s 未钉住（v3 发不出去，用 --trust <配对码> 补；只跑 v2 可以不钉）" % "对端指纹")
+    if "COMPAT_V2" in cfg:
+        print("%-12s %s" % ("兼容 v2", "开（收明文命令）" if cfg["COMPAT_V2"] != "0" else "关（只收 v3）"))
+    print("%-12s %s" % ("对端版本", cfg.get("PROTO") or "未定（首次发令自动探测）"))
 
 
 if __name__ == "__main__":
