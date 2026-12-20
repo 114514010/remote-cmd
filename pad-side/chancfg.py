@@ -195,11 +195,12 @@ def wizard(p, role):
     own_pub = seal.x25519_base(sk)
 
     if role == "pad":
-        print("\n是否兼容旧版 v2 的明文命令？")
-        print("  1 = 四端都能通，但 v2 那条路是明文（命令正文对 broker 可见）")
-        print("  0 = 只认 v3 加密，旧版 ctl 发不进来（更安全，建议旧端升完再改 0）")
-        v = _ask("兼容 v2 明文命令（1/0）", cur.get("COMPAT_V2", "1"))
-        cfg["COMPAT_V2"] = "0" if v.strip() == "0" else "1"
+        print("\n是否允许旧版 v2 控制端用明文命令打进来？")
+        print("  0 = 只认 v3 加密（默认，推荐）——旧控制端会被拒收，命令正文对 broker 不可见")
+        print("  1 = 允许，但 v2 那条路是明文（命令正文和 TOKEN 都会被 broker 看到）")
+        print("      只在旧控制端还没升级、必须临时通一下的时候开，升完记得改回 0")
+        v = _ask("兼容 v2 明文命令（1/0）", cur.get("COMPAT_V2", "0"))
+        cfg["COMPAT_V2"] = "1" if v.strip() == "1" else "0"
 
     if role == "ctl":
         print("\n钉住设备端公钥（防止连到假设备）。设备端 --setup 结束时会打印一串 52 位配对码。")
@@ -328,7 +329,7 @@ def show():
     else:
         print("%-12s 未钉住（v3 发不出去，用 --trust <配对码> 补；只跑 v2 可以不钉）" % "对端指纹")
     if "COMPAT_V2" in cfg:
-        print("%-12s %s" % ("兼容 v2", "开（收明文命令）" if cfg["COMPAT_V2"] != "0" else "关（只收 v3）"))
+        print("%-12s %s" % ("兼容 v2", "开（收明文命令，不安全）" if cfg["COMPAT_V2"] != "0" else "关（只收 v3 加密）"))
     print("%-12s %s" % ("对端版本", cfg.get("PROTO") or "未定（首次发令自动探测）"))
 
 
