@@ -12,7 +12,10 @@
     S→C  b"RC4K" + eph(32) + HMAC(psk, 前面 + 客户端 eph)
     会话密钥 K = HKDF(X25519(eph_c, eph_s), salt=eph_c+eph_s, info="rc4-desktop")
     aad 分方向（rc4d-c2s / rc4d-s2c），防跟方向重放
-PSK 就是通道口令（chan.cfg 的 TOKEN）；没有 PSK 谁也别想握手。
+
+配对（M1）：握手完成后、发元信息之前，双方再互相证明持有设备长期私钥，
+被控端查本地授权表；不在表里的必须本机显示 6 位码、由控制端输入才能配对。
+口令只负责「能不能连上来」，控制权由配对产生（详见 pairing.py / docs/SECURITY.txt）。
 
 用法：
     python3 rdlink.py serve  --port 7901 --token <口令> [--fps 8]
@@ -51,6 +54,14 @@ AAD_C2S = b"rc4d-c2s"
 AAD_S2C = b"rc4d-s2c"
 KDF_INFO = b"rc4-desktop"
 MAXRM = 32 << 20
+
+# 配对（M1）：走已加密通道，握手之后、元信息之前
+T_PAIR_HELLO = 0x20     # S->C server_lt_pub(32) + nonce(16)
+T_PAIR_PROOF = 0x21     # C->S client_lt_pub(32) + proof(32)
+T_PAIR_OK = 0x22
+T_PAIR_DENY = 0x23      # + 原因
+T_PAIR_CODE = 0x24      # S->C 请控制端输入配对码
+T_PAIR_CODE_IN = 0x25   # C->S 6 位 ascii
 
 
 class LinkError(RuntimeError):
@@ -151,7 +162,8 @@ def _open(key, aad, blob):
 class DeskServer:
     def __init__(self, psk, bind="127.0.0.1", port=7901, fps=8.0,
                  quality="light", tile=64, display=None, verbose=True,
-                 use_damage=True, use_shm=True, screen=None, inp=None):
+                 use_damage=True, use_shm=True, screen=None, inp=None,
+                 on_pair=None, pair_ttl=60.0):
         if not psk:
             raise LinkError("没有口令就不给开桌面（拒绝启动）")
         self.psk = psk
@@ -167,6 +179,8 @@ class DeskServer:
         self.backend = "?"
         self._screen_in = screen      # 外部注入的后端（Windows / Android）
         self._inp_in = inp
+        self._on_pair = on_pair       # 新设备请求配对时的本机提示钩子
+        self.pair_ttl = pair_ttl      # 等控制端输码的时长，超时即拒
         self.screen = None
         self.inp = None
         self.stats = {"frames": 0, "bytes": 0, "events": 0, "denied": 0}
@@ -206,10 +220,19 @@ class DeskServer:
                     continue
                 conn, addr = ls.accept()
                 self._log("连入 %s:%d，开始握手" % addr)
+                import audit
+                rmt = "%s:%d" % (addr[0], addr[1])
+                t_start = time.time()
+                audit.record("session.start", remote=rmt)
                 try:
                     self._session(conn, addr, stop)
+                    audit.record("session.end", remote=rmt,
+                                 duration=round(time.time() - t_start, 1))
                 except (LinkError, OSError, ValueError) as e:
                     self.stats["denied"] += 1
+                    audit.record("session.deny", remote=rmt,
+                                 detail=str(e)[:120],
+                                 duration=round(time.time() - t_start, 1))
                     self._log("会话结束：%s" % e)
                 finally:
                     try:
@@ -228,9 +251,84 @@ class DeskServer:
                 self.inp.close()
             self._log("退出，统计 %s" % self.stats)
 
+    # ------------------------------------------------------------ 配对（M1）
+    def _recv1(self, conn, key, want, timeout=70.0):
+        """在配对阶段收一条指定类型的消息。"""
+        fr = FrameReader()
+        conn.settimeout(timeout)
+        try:
+            while True:
+                d = conn.recv(65536)
+                if not d:
+                    return None
+                for blob in fr.feed(d):
+                    try:
+                        plain = _open(key, AAD_C2S, blob)
+                    except ValueError:
+                        continue
+                    if plain and plain[0] == want:
+                        return plain
+        finally:
+            conn.settimeout(None)
+
+    def _pair(self, conn, key):
+        """握手之后、发元信息之前：证明设备身份，并确认这台机器同意被控。
+
+        token 过了只说明能连上来。能不能操作这台机器，要本机点头。
+        """
+        import audit
+        import pairing
+        sk, _ = pairing.identity()
+        nonce = os.urandom(16)
+        send_msg(conn, _seal(key, AAD_S2C,
+                             bytes([T_PAIR_HELLO]) + pairing.pub_of(sk) + nonce))
+        m = self._recv1(conn, key, T_PAIR_PROOF)
+        if m is None:
+            raise LinkError("对端没有回应配对请求")
+        cpub, prf = m[1:33], m[33:65]
+        if len(prf) != 32 or not pairing.verify(cpub, sk, nonce, prf):
+            send_msg(conn, _seal(key, AAD_S2C,
+                                 bytes([T_PAIR_DENY]) + "配对证明不通过".encode()))
+            audit.record("pair.deny", peer=cpub.hex(), detail="配对证明不通过")
+            raise LinkError("配对证明不通过：对端不持有该设备长期私钥")
+        h = cpub.hex()
+        if pairing.is_paired(h):
+            pairing.touch(h)
+            audit.record("pair.recheck", peer=h, remote="")
+            send_msg(conn, _seal(key, AAD_S2C, bytes([T_PAIR_OK])))
+            self._log("配对复核通过：已授权设备 %s…" % h[:16])
+            return
+        code = pairing.code_for(h, sk)
+        self._log("新设备请求配对 %s…   配对码 %s   （%d 秒内在控制端输入；"
+                  "不输入即拒绝）" % (h[:16], code, int(self.pair_ttl)))
+        audit.record("pair.request", peer=h, detail="本机显示配对码")
+        if self._on_pair:
+            try:
+                self._on_pair(h, code)
+            except Exception:
+                pass
+        send_msg(conn, _seal(key, AAD_S2C, bytes([T_PAIR_CODE])))
+        for i in range(3):
+            m = self._recv1(conn, key, T_PAIR_CODE_IN, timeout=self.pair_ttl)
+            if m is None:
+                break
+            if pairing.check_code(h, m[1:].decode("ascii", "replace")):
+                pairing.add(h, "")
+                audit.record("pair.ok", peer=h, detail="本机确认通过")
+                send_msg(conn, _seal(key, AAD_S2C, bytes([T_PAIR_OK])))
+                self._log("配对成功，已写入 peers：%s…" % h[:16])
+                return
+            self._log("配对码不对，还剩 %d 次" % (3 - i - 1))
+            send_msg(conn, _seal(key, AAD_S2C, bytes([T_PAIR_CODE])))
+        audit.record("pair.deny", peer=h, detail="配对码错误或超时")
+        send_msg(conn, _seal(key, AAD_S2C,
+                             bytes([T_PAIR_DENY]) + "配对码错误或超时".encode()))
+        raise LinkError("配对被拒：本机没有完成确认，控制权不成立")
+
     def _session(self, conn, addr, stop):
         key = server_handshake(conn, self.psk)
         self._log("握手完成，会话密钥已协商（AEAD 已开）")
+        self._pair(conn, key)
         meta = json.dumps({"w": self.screen.width, "h": self.screen.height,
                            "tile": self.tile, "fps": self.fps,
                            "quality": self.quality, "proto": "rc4-desktop",
@@ -297,7 +395,7 @@ class DeskServer:
 
 # ------------------------------------------------------------- 客户端
 class DeskClient:
-    def __init__(self, psk, host="127.0.0.1", port=7901, timeout=8.0):
+    def __init__(self, psk, host="127.0.0.1", port=7901, timeout=8.0, pair_code=None, pair_ident=None):
         if not psk:
             raise LinkError("没有口令连不上")
         self.psk = psk
@@ -305,7 +403,9 @@ class DeskClient:
         self.port = port
         self.timeout = timeout
         self.sock = None
-        self.key = None
+        self.skey = None          # 会话密钥（原来叫 self.key，把 key() 方法遮蔽了）
+        self.pair_code = pair_code
+        self.pair_ident = pair_ident
         self.meta = {}
         self.prev = None
         self.fr = FrameReader()
@@ -315,9 +415,10 @@ class DeskClient:
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         s.settimeout(self.timeout)
         self.sock = s
-        self.key, leftover = client_handshake(s, self.psk)
+        self.skey, leftover = client_handshake(s, self.psk)
+        leftover = self._pair_step(s, leftover)
         for blob in leftover:
-            plain = _open(self.key, AAD_S2C, blob)
+            plain = _open(self.skey, AAD_S2C, blob)
             if plain[0] == 0x01:
                 self.meta = json.loads(plain[1:].decode())
         while not self.meta:
@@ -328,14 +429,56 @@ class DeskClient:
             if not d:
                 raise LinkError("对端在发元信息前断开")
             for blob in self.fr.feed(d):
-                plain = _open(self.key, AAD_S2C, blob)
+                plain = _open(self.skey, AAD_S2C, blob)
                 if plain[0] == 0x01:
                     self.meta = json.loads(plain[1:].decode())
         s.settimeout(None)
         return self.meta
 
+    # -------------------------------------------------------- 配对（M1）
+    def _ask_code(self):
+        try:
+            return input("配对码（被控端屏幕上显示的 6 位）: ").strip()
+        except EOFError:
+            raise LinkError("需要配对码，但当前拿不到输入：加 --pair-code 参数")
+
+    def _pair_step(self, s, leftover):
+        """证明本机持有设备长期私钥；首次连接还要输被控端显示的配对码。"""
+        import pairing
+        fr = FrameReader()
+        blobs = list(leftover)
+        csk, cpub = self.pair_ident or pairing.identity()
+        while True:
+            while blobs:
+                blob = blobs.pop(0)
+                try:
+                    plain = _open(self.skey, AAD_S2C, blob)
+                except ValueError:
+                    continue
+                t = plain[0]
+                if t == T_PAIR_HELLO:
+                    spub, nonce = plain[1:33], plain[33:49]
+                    self._send(bytes([T_PAIR_PROOF]) + cpub
+                               + pairing.proof(csk, spub, nonce))
+                    continue
+                if t == T_PAIR_CODE:
+                    code = self.pair_code if self.pair_code is not None else self._ask_code()
+                    self._send(bytes([T_PAIR_CODE_IN]) + code.encode())
+                    continue
+                if t == T_PAIR_OK:
+                    return blobs
+                if t == T_PAIR_DENY:
+                    raise LinkError("被控端拒绝配对：%s"
+                                    % plain[1:].decode("utf-8", "replace"))
+                blobs.insert(0, blob)
+                return blobs
+            d = s.recv(65536)
+            if not d:
+                raise LinkError("配对阶段对端断开")
+            blobs.extend(fr.feed(d))
+
     def _send(self, plain):
-        send_msg(self.sock, _seal(self.key, AAD_C2S, plain))
+        send_msg(self.sock, _seal(self.skey, AAD_C2S, plain))
 
     def move(self, x, y):
         self._send(b"\x10" + struct.pack(">HH", int(x), int(y)))
@@ -370,7 +513,7 @@ class DeskClient:
         wire = 0
         for blob in self.fr.feed(d):
             wire += len(blob)
-            plain = _open(self.key, AAD_S2C, blob)
+            plain = _open(self.skey, AAD_S2C, blob)
             if plain[0] == 0x02:
                 w, h, rgb = framed.decode_frame(plain[1:], self.prev)
                 self.prev = rgb
@@ -393,16 +536,34 @@ def selftest(port=7911, seconds=6.0):
     import threading
 
     psk = "selftest-" + secrets.token_hex(8)
+    import pairing
+    import seal as _sm
+
     stop = threading.Event()
-    srv = DeskServer(psk, port=port, fps=8.0)
+    srv = DeskServer(psk, port=port, fps=8.0, pair_ttl=2.0)
     th = threading.Thread(target=srv.serve_forever, args=(stop,), daemon=True)
     th.start()
     time.sleep(0.8)
 
-    cli = DeskClient(psk, port=port)
+    # 控制端用一套独立身份（真实部署里在另一台机器上）
+    csk, cpub = _sm.gen_keypair()
+    ident = (csk, cpub)
+    pairing.remove(cpub.hex())
+
+    # M1 验收①：口令正确、但没配对 → 必须被拒
+    t0 = time.time()
+    try:
+        DeskClient(psk, port=port, pair_ident=ident, pair_code="").connect()
+        print("[M1 未配对] FAIL 口令对了不该放行")
+    except (LinkError, OSError, ValueError) as e:
+        print("[M1 未配对] OK  被拒 %.1fs：%s" % (time.time() - t0, e))
+
+    # 本机确认一次（真机上这一步是托盘弹窗/控制台输码）
+    pairing.add(cpub.hex(), "selftest")
+    cli = DeskClient(psk, port=port, pair_ident=ident)
     t0 = time.time()
     meta = cli.connect()
-    print("[握手] %.0f ms  meta=%s" % ((time.time() - t0) * 1000, meta))
+    print("[M1 已配对] OK  握手 %.0f ms  meta=%s" % ((time.time() - t0) * 1000, meta))
 
     # 错口令必须被拒
     bad = DeskClient("wrong-" + psk, port=port)
@@ -443,6 +604,17 @@ def selftest(port=7911, seconds=6.0):
         diff = sum(1 for i in range(0, len(raw), 4099) if raw[i] != rgb[i])
         print("[帧流] 与本地直抓抽样比对：%d 个采样点不一致（0 = 画面一致）" % diff)
     cli.close()
+    time.sleep(0.3)
+
+    # M1 验收②：撤销配对后，同一个控制端立刻进不来（服务没重启）
+    pairing.remove(cpub.hex())
+    t0 = time.time()
+    try:
+        DeskClient(psk, port=port, pair_ident=ident, pair_code="").connect()
+        print("[M1 撤销] FAIL 撤销后还连得上")
+    except (LinkError, OSError, ValueError) as e:
+        print("[M1 撤销] OK  撤销后立即失效 %.1fs：%s" % (time.time() - t0, e))
+
     stop.set()
     time.sleep(0.6)
     print("[完成] 服务端最终统计 %s" % srv.stats)
@@ -490,6 +662,8 @@ def main():
     s2.add_argument("--token", default="")
     s2.add_argument("--token-file", default="")
     s2.add_argument("--token-stdin", action="store_true")
+    s2.add_argument("--pair-code", default=None,
+                    help="首次配对的 6 位码（不给则交互输入）")
     s2.add_argument("--png", default="")
     s2.add_argument("--seconds", type=float, default=5.0)
     s3 = sub.add_parser("selftest")
@@ -508,7 +682,7 @@ def main():
                    quality=a.quality, tile=a.tile,
                    use_damage=a.damage, use_shm=a.shm).serve_forever()
     elif a.mode == "client":
-        c = DeskClient(a.token, a.host, a.port)
+        c = DeskClient(a.token, a.host, a.port, pair_code=a.pair_code)
         print("meta:", c.connect())
         t0 = time.time()
         n = 0
