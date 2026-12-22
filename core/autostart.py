@@ -141,7 +141,7 @@ def install_linux(argv):
     body = _desktop_entry(argv)
     with open(path, "w", encoding="utf-8") as f:
         f.write(body)
-    os.chmod(path, 0o644)
+    os.chmod(path, 0o600)
     return {"where": path, "value": body}
 
 

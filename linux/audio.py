@@ -283,8 +283,7 @@ def cmd_play(a):
 def _resolve_token(a):
     """口令别走 argv（R-2）：优先 --token-file / --token-stdin。"""
     if getattr(a, "token", ""):
-        print("[warn] --token 会出现在 ps 里，建议改用 --token-file", file=sys.stderr)
-        return a.token
+        raise SystemExit("--token 已停用：口令会进 ps，改用 --token-file 或 --token-stdin")
     if getattr(a, "token_file", ""):
         with open(a.token_file, "r", encoding="utf-8") as f:
             return f.read().strip()

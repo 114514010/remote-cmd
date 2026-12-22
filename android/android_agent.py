@@ -6,8 +6,9 @@
   B) 当控制端（client）：不需要 root，Termux 里 python 直接看别人屏幕、发输入。
 
     python3 android_agent.py check                      # 自检：有没有 root / screencap / input
-    python3 android_agent.py serve --port 7950 --token 口令
-    python3 android_agent.py client --host 1.2.3.4 --port 7950 --token 口令
+    python3 android_agent.py serve --port 7950 --token-file 口令.txt
+    python3 android_agent.py client --host 1.2.3.4 --port 7950 --token-stdin
+    （--token 已停用：口令走 argv 会进 ps）
 
 已知限制（写明白，不藏着）：
   - `input text` 只送 ASCII，中文需要 ADBKeyboard 之类的输入法；

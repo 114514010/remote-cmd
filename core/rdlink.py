@@ -18,9 +18,10 @@
 口令只负责「能不能连上来」，控制权由配对产生（详见 pairing.py / docs/SECURITY.txt）。
 
 用法：
-    python3 rdlink.py serve  --port 7901 --token <口令> [--fps 8]
-    python3 rdlink.py client --host 1.2.3.4 --port 7901 --token <口令> --png out.png
+    python3 rdlink.py serve  --port 7901 --token-stdin [--fps 8]
+    python3 rdlink.py client --host 1.2.3.4 --port 7901 --token-stdin --png out.png
     python3 rdlink.py selftest
+    （口令只走 --token-stdin 或 --token-file；--token 已停用，会进 ps）
 """
 import argparse
 import hashlib
@@ -629,12 +630,11 @@ def _resolve_token(a, ap):
         with open(a.token_file, "r", encoding="utf-8") as f:
             t = f.read().strip()
     else:
-        t = getattr(a, "token", "")
-        if t:
-            print("[warn] --token 会出现在 ps 里，建议改 --token-stdin 或 --token-file",
-                  file=sys.stderr)
+        t = ""
+        if getattr(a, "token", ""):
+            ap.error("--token 已停用：口令会进 ps / /proc/<pid>/cmdline，改用 --token-stdin 或 --token-file")
     if not t:
-        ap.error("没给口令：用 --token-stdin（推荐）/ --token-file / --token")
+        ap.error("没给口令：用 --token-stdin（推荐）/ --token-file")
     return t
 
 

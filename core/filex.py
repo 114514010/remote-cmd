@@ -6,7 +6,7 @@
 特性：32 KB 分块、逐块加密、整文件 sha256 校验、断点续传（--offset）、
 服务端 root 沙箱（realpath 必须落在 root 内）、错误 token 直接拒。
 
-注：本文件在仓库里与 distributable 版本一致，--token 仍在但会告警（审计 R-2）。
+注：--token 已停用（会进 ps / shell history），口令只走 --token-file 或 --token-stdin（审计 R-2 / P3-7）。
 """
 import argparse
 import hashlib
@@ -249,8 +249,7 @@ def _resolve_token(a, ap):
     if getattr(a, "token_stdin", False):
         return sys.stdin.readline().strip()
     if getattr(a, "token", None):
-        print("[warn] --token 会出现在 ps / shell history 里，建议改用 --token-file", flush=True)
-        return a.token
+        ap.error("--token 已停用：口令会进 ps / shell history，改用 --token-file 或 --token-stdin")
     ap.error("没有口令：用 --token-file（推荐）或 --token-stdin")
 
 
@@ -355,7 +354,7 @@ def main():
             c.add_argument("--local", required=True)
             c.add_argument("--remote", required=True)
     a = ap.parse_args()
-    if a.cmd in ("serve", "get", "put"):
+    if a.cmd in ("serve", "get", "put", "ls"):   # ls 以前漏了：既不走 --token 告警，空口令也照样连
         a.token = _resolve_token(a, ap)
     if a.cmd == "serve":
         return serve(a)

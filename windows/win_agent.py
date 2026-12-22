@@ -2,8 +2,9 @@
 
     Windows:
         python win_agent.py check                 # 逐项自检：屏幕、输入、编码
-        python win_agent.py serve --port 7950 --token 口令
-        python win_agent.py client --host 1.2.3.4 --port 7950 --token 口令
+        python win_agent.py serve --port 7950 --token-file 口令.txt
+        python win_agent.py client --host 1.2.3.4 --port 7950 --token-stdin
+        （--token 已停用：口令走 argv 会进 ps）
 
     任何平台:
         python win_agent.py selfcheck             # 验 BGRA→RGB 转换 + 后端注入是否真能互通
