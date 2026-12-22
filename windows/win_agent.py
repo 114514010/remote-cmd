@@ -133,7 +133,12 @@ def selfcheck():
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     time.sleep(1.2)
-    c = rdlink.DeskClient("SELFCHECK", "127.0.0.1", 7971)
+    # 控制端用一套独立身份（真实部署里在另一台机器上），并模拟一次本机确认
+    import seal as _sm
+    import pairing
+    csk, cpub = _sm.gen_keypair()
+    pairing.add(cpub.hex(), "selfcheck")
+    c = rdlink.DeskClient("SELFCHECK", "127.0.0.1", 7971, pair_ident=(csk, cpub))
     meta = c.connect()
     print("握手 → 元信息 %dx%d 后端=%s" % (meta["w"], meta["h"], srv.backend))
     c.move(100, 150)

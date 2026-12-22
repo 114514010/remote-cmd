@@ -197,7 +197,11 @@ def cmd_serve(a):
 
 
 def cmd_client(a):
-    c = rdlink.DeskClient(a.token, a.host, a.port)
+    import seal as _sm
+    import pairing
+    csk, cpub = _sm.gen_keypair()
+    pairing.add(cpub.hex(), "selfcheck")
+    c = rdlink.DeskClient(a.token, a.host, a.port, pair_ident=(csk, cpub))
     meta = c.connect()
     print("连上 %dx%d 后端=%s" % (meta["w"], meta["h"], meta.get("name", "?")))
     t0 = time.time()

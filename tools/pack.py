@@ -9,7 +9,6 @@
     remote-cmd-android.zip   core + android
 
 包内是平铺的（所有 .py 同一层），所以 python3 rdlink.py serve 这类命令不用改。
-legacy/v3 不进任何包：只有 v3 的 MQTT 通道用得到 chancfg/mqtt_min（审计 R-18）。
 """
 import os
 import shutil

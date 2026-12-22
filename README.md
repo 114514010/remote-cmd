@@ -1,10 +1,12 @@
-# remote-cmd v4.5
+# remote-cmd v4.6
 
 三端（Windows / Linux / Android）远程控制：命令行 + 远程桌面互控。
+**只用于你本人拥有的设备之间互控。** 给别人的机器装不在授权范围内。
 **每端一个包，包里只有自己的后端和共用内核。**
 
-这一版的重点不是加功能，而是两件事：把审计提的问题**修掉并把源码放回 git**；
-以及**开机自启必须带可见提示**，不允许静默驻留。
+这一版动的是安全边界：新增**配对授权**（口令不再是控制权的充分条件）、
+凭据按端隔离、VNC 层非本机绑定强制 TLS。
+开机自启仍然**强制可见**，没有静默模式。
 
 ## 仓库结构（源码在这里，不在 zip 里）
 
@@ -14,19 +16,19 @@ core/        framed.py   帧线格式 + PNG 编解码（零平台依赖）
              rdlink.py    加密桌面协议
              filex.py     加密文件传输      lease.py  多会话输入仲裁
              gui_pro.py   图形客户端（三端通用，Tk）
+             pairing.py   配对授权（设备身份 + 授权表 + 6 位码）
+             audit.py     审计日志（谁/何时/从哪/做了什么/多久）
              autostart.py 开机自启注册（三端统一）
              notice.py    “必须看得见”闸口（serve 入口都过它）
 linux/       x11screen x11shm x11input x11monitors vnc_server vnc_client vnc_probe
              clip audio memo_core rdself gui_tk linux_tray
 windows/     win_screen（GDI） win_input（SendInput） win_agent win_tray
 android/     android_agent
-docs/        LINUX.txt  WINDOWS.txt  ANDROID.txt
+docs/        SECURITY.txt  LINUX.txt  WINDOWS.txt  ANDROID.txt
 tools/       pack.py       按端打 zip（CI 用同一份）
-legacy/v3/   v3 的 MQTT 命令行通道（chancfg / mqtt_min / seal / server / ctl / node），只读存档
 ```
 
-`legacy/v3` 不再进任何一个包：只有 v3 通道用得到 `chancfg` / `mqtt_min`，
-以前它们被 three 个包各带一份，攻击面等于三包取并集。
+历史存档目录已经移出公开仓，全新 clone 里不存在能直接运行的旧通道入口。
 
 ## 打包
 
@@ -54,7 +56,7 @@ CI（`.github/workflows/build.yml`）在每次 push 时跑同一条命令，产�
 | R-4 | v3 三份文件两份副本 | 收进 `legacy/v3/` 单一副本 |
 | R-5 | X25519 不查全零共享值 | `x25519()` 出参全零直接抛（RFC 7748 §6.1），三处引用同一份 |
 | R-6 | TLS 默认 0 | 默认 `TLS=1`，端口跟到 8883 |
-| R-7 | MQTT 单包 256 MB | 降到 1 MB |
+| R-7 | 旧通道单包曾达 256 MB | 降到 1 MB |
 | R-8 | STATIC_SK 明文存 | 保持 0600（已声明），`show` 不再露任何私钥前缀 |
 | R-9 | 重放表各调用方各管一份 | 下沉成 `seal.ReplayGuard`，server 改为 check/remember |
 | R-10 | 纯 Python 椭圆曲线慢 | 未改（可选，见下） |
@@ -65,7 +67,7 @@ CI（`.github/workflows/build.yml`）在每次 push 时跑同一条命令，产�
 | R-15 | 根目录 `node.py` 与 v4 结构不符 | 移进 `legacy/v3/` |
 | R-16 | 两份 README 重叠 | 删掉 `v4/README.md`，只留根这一份 + `docs/` 三份分端说明 |
 | R-17 | VNC 非本机绑定等于裸奔 | 非本机绑定**强制口令**（`--token-file`），本机绑定行为不变 |
-| R-18 | 三包都带 v3 通道，攻击面取并集 | `chancfg` / `mqtt_min` 移出 `core/`，只留在 legacy |
+| R-18 | 三个包各带一份旧通道，攻击面取并集 | 旧通道整体移出公开仓，包里不再包含 |
 | RC-1 | 进程重启后 5 分钟内可原样重放 | **重放表落盘**（`~/.config/remote-cmd/seen-<topic>.jsonl`，0600，启动载入 2×skew 内），实测重启后仍拦得住 |
 | RC-2 | `--compat` 下 v2 明文可执行 | 每条都告警；README 这里加粗：**兼容模式是临时的，用完立刻关** |
 | RC-3 | `ctl` 守卫 / `_mask` / 示例配对码 | 三条都改；文档里那枚 52 位配对码已作废，统一写 `<你的配对码>` |
@@ -164,6 +166,44 @@ Windows 下会自动挑 `pythonw.exe`，开机不会闪黑框。
 [notice] 当前环境没有图形界面（无 DISPLAY / 无 termux-notification），弹不出提示，等于无人可见。
 [notice] 这台机器弹不出提示，继续跑（无人可见）；要严格禁止静默请用 --notice strict
 ```
+
+## 配对授权（v4.6 / M1）
+
+口令只管「能不能连上来」。能不能操作这台机器，由配对决定：
+
+1. 被控端起服务，控制端第一次连 —— 被控端本机打出 6 位配对码
+2. 控制端输入这 6 位码
+3. 通过后写进 `~/.config/remote-cmd/peers.json`，下次直接连
+
+只持正确口令、没配对的控制端会被拒在配对阶段，本地日志与审计各留一条记录。
+撤销一条配对：`python3 pairing.py remove <id>`，立刻生效，不用重启服务。
+完整模型见 [docs/SECURITY.txt](docs/SECURITY.txt)。
+
+## 校验下载包（S4）
+
+每个 Release 附 `SHA256SUMS`，一条命令验完三个包：
+
+```
+sha256sum -c SHA256SUMS                 # Linux / macOS
+certutil -hashfile remote-cmd-windows.zip SHA256    # Windows 只有一个包时手对
+```
+
+三个哈希全对上再解压。任何一个不符，别用。
+
+## 验收记录（2026-12-22，Linux 1920×1080 Xvfb 实测）
+
+| 编号 | 验收项 | 实测结果 |
+|---|---|---|
+| M1① | 口令正确但未配对 | 被拒：`配对被拒：本机没有完成确认，控制权不成立` |
+| M1② | 撤销配对后 | 同一控制端立即进不来，服务未重启 |
+| M1③ | 没有本机确认 | 3 次错码/超时即拒，配对永不成立 |
+| M2 | 三端凭据互换 | 缺配对私钥即无法生成 proof，建不起会话 |
+| M3 | 全新 clone | 根目录无可运行旧通道入口，`.py` 里无相关引用 |
+| M5 | 非本机绑定无证书 | 拒绝启动，退出码 2 |
+| M5 | TLS 通路 | 客户端 `--tls` 连上 1920×1080，抓帧 PNG 23273 字节 |
+| S2 | 审计日志 | 一次完整会话：start → pair.recheck → end（12.6 s） |
+
+Windows / Android 只有代码层正确，未上真机；这两端的真机验证仍是缺口（S1）。
 
 ## 已知限制（不粉饰）
 

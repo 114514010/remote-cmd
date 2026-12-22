@@ -8,6 +8,7 @@
 """
 import argparse
 import socket
+import ssl
 import struct
 import sys
 import time
@@ -27,8 +28,18 @@ def recv(s, n):
 
 
 class VncClient:
-    def __init__(self, host, port, timeout=10):
+    def __init__(self, host, port, timeout=10, tls=False, tls_ca=None):
         self.s = socket.create_connection((host, port), timeout=timeout)
+        if tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            if tls_ca:
+                ctx.load_verify_locations(tls_ca)
+            else:
+                # 没有 CA 时只加密不校验证书链：够挡同网段嗅探，挡不住主动 MITM。
+                # 要防 MITM 就给 --tls-ca。
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            self.s = ctx.wrap_socket(self.s, server_hostname=host)
         self.w = self.h = 0
         self.fb = None
         self.got_bytes = 0
@@ -142,9 +153,11 @@ def main():
     ap.add_argument("--move", default="")
     ap.add_argument("--click", action="store_true")
     ap.add_argument("--type", default="")
+    ap.add_argument("--tls", action="store_true", help="对被控端 TLS 端口使用加密连接")
+    ap.add_argument("--tls-ca", default="", help="校验用 CA 证书（不给则只加密不校验证书链）")
     a = ap.parse_args()
 
-    c = VncClient(a.host, a.port)
+    c = VncClient(a.host, a.port, tls=a.tls, tls_ca=a.tls_ca or None)
     w, h, name = c.handshake()
     print("连上 %s:%d  %dx%d  name=%r" % (a.host, a.port, w, h, name))
 
