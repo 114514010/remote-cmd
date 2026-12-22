@@ -4,9 +4,12 @@
 让"兼容入口"真的能用。
 
 安全边界（代码里强制，不靠自觉）：
-  * 默认只绑 127.0.0.1，绑别的地址必须显式 --allow-nonlocal
-  * 非本机绑定必须配口令（--token-file / --token-stdin）：RFB 的 None 认证等于没认证，
-    但这层口令是明文前置的，只能挡误连和瞎扫，防不了嗅探；要真安全就留回环 + 隧道
+  * 默认只绑 127.0.0.1；绑别的地址要显式 --allow-nonlocal
+  * 非本机绑定必须同时满足两条，少一条就直接拒绝启动：
+      1. 给 --tls-cert / --tls-key，走 TLS 1.2+（M5）
+      2. 给口令（--token-file / --token-stdin）
+    RFB 自带的认证在握手阶段是明文交换的，同网段抓包直接能看到口令，
+    加多少口令都只是裸奔——所以没证书就不允许绑出去。
   * 只支持 security type 1 (None)：不做 VncAuth 的 DES 挑战，
     因为标准库没有 DES，而自己写 DES 只会把安全性降到"看起来加密"
 
@@ -20,6 +23,7 @@ import hmac
 import os
 import select
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -49,16 +53,22 @@ def _recv(sock, n):
 
 class VncServer:
     def __init__(self, bind="127.0.0.1", port=5901, display=None,
-                 allow_nonlocal=False, encoding="zlib", verbose=True, token=None):
+                 allow_nonlocal=False, encoding="zlib", verbose=True, token=None,
+                 tls_cert=None, tls_key=None):
         nonlocal_bind = bind not in ("127.0.0.1", "localhost", "::1")
         if nonlocal_bind and not allow_nonlocal:
             raise VncError("拒绝把无认证 VNC 绑到 %s（要开就加 --allow-nonlocal，并配 --token-file）" % bind)
+        if nonlocal_bind and not (tls_cert and tls_key):
+            raise VncError(
+                "拒绝把 VNC 绑到 %s：非本机绑定必须走 TLS。\n"
+                "  RFB 自带的认证在握手阶段是明文交换的，同网段抓包直接能看到口令，\n"
+                "  加多少口令都只是裸奔。给 --tls-cert / --tls-key 再试；\n"
+                "  没有证书就把 --bind 留 127.0.0.1，外面套 SSH 隧道（标准客户端照常用）。" % bind)
         if nonlocal_bind and not token:
             raise VncError(
-                "非本机绑定必须给口令：RFB 的 None 认证等于没有认证，\n"
-                "  没人拦的话扫到端口就能看你的屏。用 --token-file / --token-stdin。\n"
-                "  注意这层口令是明文前置的，只能挡误连和瞎扫，防不了嗅探；\n"
-                "  要真正安全就把 --bind 留 127.0.0.1，外面套 SSH 隧道（标准客户端照常用）。")
+                "非本机绑定除了 TLS 还要给口令（两层都要）：用 --token-file / --token-stdin。")
+        self.tls_cert = tls_cert
+        self.tls_key = tls_key
         self.token = token
         self.bind = bind
         self.port = port
@@ -82,6 +92,12 @@ class VncServer:
         ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         ls.bind((self.bind, self.port))
         ls.listen(2)
+        tls_ctx = None
+        if self.tls_cert and self.tls_key:
+            tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls_ctx.load_cert_chain(self.tls_cert, self.tls_key)
+            self._log("TLS 已启用（%s）" % self.tls_cert)
         self._log("监听 %s:%d  %dx%d  encoding=%s"
                   % (self.bind, self.port, self.screen.width, self.screen.height,
                      self.encoding))
@@ -93,7 +109,18 @@ class VncServer:
                 if not r:
                     continue
                 conn, addr = ls.accept()
-                self._log("VNC 客户端连入 %s:%d" % addr)
+                if tls_ctx is not None:
+                    try:
+                        conn = tls_ctx.wrap_socket(conn, server_side=True)
+                    except (ssl.SSLError, OSError) as e:
+                        self._log("TLS 握手失败，丢弃 %s:%d：%s" % (addr[0], addr[1], e))
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        continue
+                self._log("VNC 客户端连入 %s:%d%s" % (addr[0], addr[1],
+                                                    " [TLS]" if tls_ctx else ""))
                 try:
                     self._session(conn)
                 except (VncError, OSError, ValueError) as e:
@@ -246,6 +273,8 @@ def main():
     ap.add_argument("--token", default="")
     ap.add_argument("--token-file", default="")
     ap.add_argument("--token-stdin", action="store_true")
+    ap.add_argument("--tls-cert", default="", help="非本机绑定必填：证书链 PEM")
+    ap.add_argument("--tls-key", default="", help="非本机绑定必填：私钥 PEM")
     ap.add_argument("--encoding", default="zlib", choices=["zlib", "raw"])
     a = ap.parse_args()
     tok = ""
@@ -258,7 +287,9 @@ def main():
         tok = a.token
     try:
         VncServer(a.bind, a.port, a.display, a.allow_nonlocal,
-                  a.encoding, token=tok).serve_forever()
+                  a.encoding, token=tok,
+                  tls_cert=a.tls_cert or None,
+                  tls_key=a.tls_key or None).serve_forever()
     except VncError as e:
         print("拒绝启动：%s" % e, file=sys.stderr)
         return 2
