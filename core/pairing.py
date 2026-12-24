@@ -167,7 +167,44 @@ def _load_fail():
             continue
 
 
+_MAX_BUCKETS = 1000
+
+
+def _trim_buckets():
+    """桶数量封顶。攻击者换公钥、换 IP 刷，pairfail.json 会无限长大。
+
+    光按 last 淘汰不够：持续被刷的时候，真正在锁人的那个桶的 last 反而不动，
+    会被新垃圾挤掉。所以先按「是不是还在锁人」分两堆——正在锁人的先全留下，
+    剩下名额才按 last 淘汰。两边阈值不同（配对码 5/300s、口令 10/60s），
+    靠键名前缀 auth: 区分。
+    """
+    p = _fail_cache["peers"]
+    if len(p) <= _MAX_BUCKETS:
+        return False
+    now = time.time()
+    locked, rest = [], []
+    for k, v in p.items():
+        if k.startswith("auth:"):
+            thr, lim = _AUTH_MAX, _AUTH_LOCK
+        else:
+            thr, lim = _FAIL_MAX, _LOCK_SEC
+        if v["n"] >= thr and now - v["last"] < lim:
+            locked.append((k, v))
+        else:
+            rest.append((k, v))
+    room = _MAX_BUCKETS - len(locked)
+    if room < 0:                    # 全在锁人还超了：只能按时间留最新的
+        locked.sort(key=lambda kv: kv[1]["last"], reverse=True)
+        keep = locked[:_MAX_BUCKETS]
+    else:
+        rest.sort(key=lambda kv: kv[1]["last"], reverse=True)
+        keep = locked + rest[:room]
+    _fail_cache["peers"] = dict(keep)
+    return True
+
+
 def _save_fail():
+    _trim_buckets()
     try:
         _write0600(_fail_path(), json.dumps(
             {"n": _fail_cache["n"], "last": _fail_cache["last"],
