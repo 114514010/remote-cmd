@@ -142,10 +142,12 @@ class MqttPipe:
 
 
 def make_mqtt(host, port=8883, use_tls=True, user=None, pwd=None,
-              client_id=None, keepalive=DEFAULT_KEEPALIVE, timeout=15):
+              client_id=None, keepalive=DEFAULT_KEEPALIVE, timeout=15,
+              pin=None, ca_file=None):
     return mqtt_min.MQTT(host, port, use_tls=use_tls, client_id=client_id,
                          keepalive=keepalive, username=user,
-                         password=pwd, clean=True).connect(timeout)
+                         password=pwd, clean=True,
+                         pin=pin, ca_file=ca_file).connect(timeout)
 
 
 class MqttListener:
@@ -193,8 +195,11 @@ class MqttListener:
             self._log("控制端敲门 sid=%s，建管道" % sid)
             pm = self.m
             if self.broker_cfg:
-                host, port, tls, user, pwd = self.broker_cfg
-                pm = make_mqtt(host, port, use_tls=tls, user=user, pwd=pwd, timeout=15)
+                host, port, tls, user, pwd = self.broker_cfg[:5]
+                pin = self.broker_cfg[5] if len(self.broker_cfg) > 5 else None
+                ca = self.broker_cfg[6] if len(self.broker_cfg) > 6 else None
+                pm = make_mqtt(host, port, use_tls=tls, user=user, pwd=pwd,
+                               timeout=15, pin=pin, ca_file=ca)
             pipe = MqttPipe(pm,
                             "rc/%s/c2s/%s" % (self.room, sid),
                             "rc/%s/s2c/%s" % (self.room, sid),

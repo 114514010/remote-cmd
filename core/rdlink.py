@@ -257,27 +257,50 @@ PAD_BUCKETS = (256, 1024, 8192, 65536)
 
 
 class Cipher:
-    """一个方向的 AEAD：计数器 nonce + 明文填桶。
+    """一个方向的 AEAD：消息密钥链 + 计数器 nonce + 明文填桶。
 
-    nonce 从 0 单调递增，接收端逐帧要求「必须等于期望值」，
-    重放和乱序直接抛错（TCP 保序，正常不会乱）。
-    随机 nonce 有 2^48 帧的生日碰撞上限，计数器没有这个上限，
-    顺带把重放挡在外面。
+    和 v5.5 的差别只有一处，但性质变了。v5.5 是「一个会话密钥不变，
+    nonce 递增」——拿到那个密钥，整段会话的历史和未来全能解。现在是
+    「每条消息用 HKDF 从上一个密钥推一个新密钥」，推过去就丢：
+    某一条的密钥泄漏，只影响那一条，历史解不开，往前也推不动。
+
+    这是 Signal 的对称棘轮，但没做 DH 棘轮那半——细粒度的前向保密已经
+    由「每条消息换密钥」给到，backward secrecy（被长期入侵后恢复）靠
+    现有的周期性 T_REKEY（X25519 + ML-KEM-768）顶上，没必要为它每个
+    消息跑一次 DH。
+
+    nonce 仍然是从 0 开始的计数，接收端要它来定位该推几步。允许向前跳
+    （MQTT QoS1 可能重排、TCP 丢包后重连补发），跳过的密钥缓存在
+    _skip 里等它到，缓存有上限，超了就把最旧的扔掉——那些消息就再也
+    解不开，这是故意的，不能让对端用一个很大的序号把内存撑爆。
 
     明文 = u32 真实长度 + 内容 + 随机填充，填到最近的桶（256/1K/8K/64K）。
-    这样线上长度只暴露「大概多大」，控制帧和图帧不好从长度上分辨。
     """
-    __slots__ = ("key", "tx", "rx", "pad")
+    __slots__ = ("key", "tx", "rx", "pad", "_tk", "_rk", "_skip", "_lock",
+                 "_degraded")
+
+    _SKIP_MAX = 256          # 最多同时缓存多少个跳过的消息密钥
 
     def __init__(self, key, pad=True):
-        self.key = key
+        self.key = key          # 链的根，只用于重建；实际加解密用 _tk/_rk
         self.tx = 0
         self.rx = 0
         self.pad = pad
+        self._tk = key          # 发送侧当前密钥
+        self._rk = key          # 接收侧当前密钥
+        self._skip = {}         # seq -> 消息密钥
+        self._lock = threading.Lock()
+        self._degraded = 0      # 因缓存溢出而彻底解不开的消息数（只用于审计）
 
     @staticmethod
     def _nonce(n):
         return b"\x00\x00\x00\x00" + struct.pack(">Q", n)
+
+    @staticmethod
+    def _ratchet(k):
+        # 用 HKDF 而不是直接 sha256(k)：要和其它所有派生域分开，
+        # 换成 sha256 会让这条链和别处的哈希有结构上的关联
+        return seal.hkdf(k, b"rc4-chain", b"rc4-chain-step", 32)
 
     def seal(self, aad, plain, pad=None):
         body = struct.pack(">I", len(plain)) + plain
@@ -288,18 +311,44 @@ class Cipher:
                     break
             else:
                 body += os.urandom(65536 - len(body) % 65536)
-        n = self._nonce(self.tx)
-        self.tx += 1
-        return n + seal.aead_seal(self.key, n, aad, body)
+        with self._lock:
+            self._tk = self._ratchet(self._tk)
+            k = self._tk
+            n = self._nonce(self.tx)
+            self.tx += 1
+        return n + seal.aead_seal(k, n, aad, body)
+
+    def _key_for(self, n):
+        """把接收链推到第 n 条，返回那条的消息密钥。调用方持锁。"""
+        seq = struct.unpack(">Q", n[4:12])[0]
+        if seq in self._skip:
+            return self._skip.pop(seq)
+        if seq < self.rx:
+            # 比当前进度还旧、又不在缓存里：要么重放，要么缓存早被挤掉
+            raise LinkError("消息序号过旧：重放，或跳过的密钥已过期")
+        behind = seq - self.rx
+        if behind > self._SKIP_MAX:
+            # 一次跳太远，不跟。真丢这么多帧说明链路已经烂了，
+            # 与其缓存一堆永远用不上的密钥，不如让它重连
+            raise LinkError("消息序号跳得太远（%d 条），拒绝追" % behind)
+        for _ in range(behind):
+            self._rk = self._ratchet(self._rk)
+            self._skip[self.rx] = self._rk
+            self.rx += 1
+        while len(self._skip) > self._SKIP_MAX:
+            self._skip.pop(min(self._skip), None)
+            self._degraded += 1
+        self._rk = self._ratchet(self._rk)
+        self.rx = seq + 1
+        return self._rk
 
     def open(self, aad, blob):
         if len(blob) < 13:
             raise LinkError("消息太短")
         n = blob[:12]
-        if not hmac.compare_digest(n, self._nonce(self.rx)):
-            raise LinkError("消息序号不符：重放、乱序，或两端密钥不同步")
-        body = seal.aead_open(self.key, n, aad, blob[12:])
-        self.rx += 1
+        with self._lock:
+            k = self._key_for(n)
+        body = seal.aead_open(k, n, aad, blob[12:])
         if len(body) < 4:
             raise LinkError("明文体太短")
         ln = struct.unpack(">I", body[:4])[0]
@@ -476,12 +525,21 @@ class DeskServer:
         ls = None
         if self.mqtt:
             import mqttlink
-            host, mport, tls, user, pwd = self.mqtt
-            m = mqttlink.make_mqtt(host, mport, use_tls=tls, user=user, pwd=pwd)
+            host, mport, tls, user, pwd = self.mqtt[:5]
+            pin = self.mqtt[5] if len(self.mqtt) > 5 else None
+            ca = self.mqtt[6] if len(self.mqtt) > 6 else None
+            try:
+                m = mqttlink.make_mqtt(host, mport, use_tls=tls, user=user, pwd=pwd,
+                                       pin=pin, ca_file=ca)
+            except Exception as e:
+                # 证书不对 / broker 连不上，在这儿就干净停下，别把栈抛给用户。
+                # 这条路径上还没建任何会话，停掉没有副作用。
+                self._log("连不上 broker：%s" % (e,))
+                return
             room = mqttlink.room_of(self.psk, "desktop")
             self._listener = mqttlink.MqttListener(
                 m, room, verbose=self.verbose,
-                broker_cfg=(host, mport, tls, user, pwd))
+                broker_cfg=(host, mport, tls, user, pwd, pin, ca))
             self._log("走 MQTT 隧道：broker=%s:%d tls=%s room=%s  %dx%d  fps=%.1f 抓屏=%s"
                       % (host, mport, tls, room, self.screen.width,
                          self.screen.height, self.fps, self.backend))
@@ -882,9 +940,11 @@ class DeskClient:
     def connect(self):
         if self.mqtt:
             import mqttlink
-            host, port, tls, user, pwd = self.mqtt
+            host, port, tls, user, pwd = self.mqtt[:5]
+            pin = self.mqtt[5] if len(self.mqtt) > 5 else None
+            ca = self.mqtt[6] if len(self.mqtt) > 6 else None
             m = mqttlink.make_mqtt(host, port, use_tls=tls, user=user, pwd=pwd,
-                                   timeout=self.timeout)
+                                   timeout=self.timeout, pin=pin, ca_file=ca)
             room = mqttlink.room_of(self.psk, "desktop")
             s = mqttlink.MqttConnector(m, room).connect(timeout=self.timeout)
             self._mqtt_client = m
@@ -1282,7 +1342,8 @@ def serve(a):
             with open(a.mqtt_pass_file, encoding="utf-8") as f:
                 mpw = f.read().strip()
         mqtt_cfg = (a.broker, a.broker_port, a.broker_tls,
-                    a.mqtt_user or None, mpw or None)
+                    a.mqtt_user or None, mpw or None,
+                    a.broker_fp or None, a.broker_ca or None)
 
     srv = DeskServer(a.token, bind=a.bind, port=a.port, fps=a.fps,
                      quality=a.quality, tile=a.tile,
@@ -1329,6 +1390,12 @@ def main():
     s1.add_argument("--mqtt-pass", default="",
                     help="broker 密码。会进 ps，生产请用 --mqtt-pass-file")
     s1.add_argument("--mqtt-pass-file", default="")
+    s1.add_argument("--broker-ca", default="", help="broker 的 CA 证书文件（自签 broker 用）")
+    s1.add_argument("--broker-fp", default="",
+                    help="broker 证书的 SHA256 指纹（十六进制）。给了就只认这一张，"
+                         "防系统 CA 被误签或中间设备塞自签根")
+    s1.add_argument("--no-harden", action="store_true",
+                    help="关掉进程自保（禁 core dump / 禁 ptrace）。只有要 gdb 查现场时才用")
     s1.add_argument("--port", type=int, default=7901)
     s1.add_argument("--bind", default="127.0.0.1")
     s1.add_argument("--token", default="")
@@ -1362,6 +1429,10 @@ def main():
     s2.add_argument("--mqtt-user", default="")
     s2.add_argument("--mqtt-pass", default="")
     s2.add_argument("--mqtt-pass-file", default="")
+    s2.add_argument("--broker-ca", default="")
+    s2.add_argument("--broker-fp", default="")
+    s2.add_argument("--no-harden", action="store_true",
+                    help="关掉进程自保（禁 core dump / 禁 ptrace）")
     s2.add_argument("--host", default="127.0.0.1")
     s2.add_argument("--port", type=int, default=7901)
     s2.add_argument("--token", default="")
@@ -1377,6 +1448,13 @@ def main():
     s3.add_argument("--port", type=int, default=7911)
     s3.add_argument("--seconds", type=float, default=6.0)
     a = ap.parse_args()
+    # 先自保再干活：密钥从这一刻起就在堆里了
+    if not getattr(a, "no_harden", False):
+        try:
+            import harden
+            harden.apply(verbose=True)
+        except Exception as e:
+            print("[harden] 跳过：%r" % (e,), file=sys.stderr)
 
     if a.mode in ("serve", "client"):     # selftest 自己造口令，不该要 --token
         a.token = _resolve_token(a, ap)
@@ -1390,7 +1468,8 @@ def main():
                 with open(a.mqtt_pass_file, encoding="utf-8") as f:
                     mpw = f.read().strip()
             cmq = (a.broker, a.broker_port, a.broker_tls,
-                   a.mqtt_user or None, mpw or None)
+                   a.mqtt_user or None, mpw or None,
+                   a.broker_fp or None, a.broker_ca or None)
         c = DeskClient(a.token, a.host, a.port, pair_code=a.pair_code, mqtt=cmq)
         print("meta:", c.connect())
         if getattr(a, "exec_cmd", ""):

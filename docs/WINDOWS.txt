@@ -66,3 +66,14 @@ serve 起来后托盘出现图标并立刻弹气泡（远程控制已开启 + �
 加密链路一行没改：两端各架 socketpair 当接缝，MQTT 收到的字节写进去，
 rdlink 当普通 socket 读（core/mqttlink.py）。topic 是 HMAC(口令)[:8]，
 不是口令本身。MQTT 模式下没有按来源 IP 的口令锁，只剩全局软降速。
+
+运行期加固（v5.7）
+------------------
+启动时自动做三件事，不依赖 systemd：
+  1. 关 core dump——崩了不把整个堆（会话密钥、配对表）写进磁盘
+  2. 关 ptrace——同 uid 的其它进程 attach 不上来，/proc/<pid>/mem 读不了
+  3. 设 no_new_privs——exec 通道跑的子进程带不上 setuid
+要 gdb 看现场加 --no-harden，不然 attach 不上。
+装成 systemd 用户服务时另外还有系统调用过滤、私有设备、IPC 清理。
+broker 证书可钉：--broker-fp <SHA256> / --broker-ca <文件>。公共 broker 走
+负载均衡证书每次都变，不能钉；要钉用自己架的单节点。

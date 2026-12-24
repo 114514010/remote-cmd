@@ -130,6 +130,20 @@ RestrictNamespaces=yes
 RestrictRealtime=yes
 MemoryDenyWriteExecute=yes
 UMask=0077
+# ---------- 系统调用面 ----------
+# 只留 @system-service 那一套（普通用户态服务该有的那些）。比手工列白名单
+# 稳，systemd 维护的集合，Python 解释器 + ssl + X11 都够用。
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# 不建 /dev 里的设备节点：抓屏走 X11，不需要直接碰显卡设备
+PrivateDevices=yes
+# 退出时清掉自己留下的 SysV/POSIX IPC
+RemoveIPC=yes
+# 不给 KILL 别人的能力（自己进程树内的信号不受影响）
+# 注意：这一条会让控制台的 pause 3（冻结输入）仍然可用，
+# 因为它只对自己线程发信号
+# KillMode 保持默认的 control-group
 
 [Install]
 WantedBy=default.target

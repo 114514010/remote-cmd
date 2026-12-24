@@ -2,7 +2,21 @@
 
 谁、何时、从哪、做了什么、持续多久。JSONL 一行一条，追加入库，可直接导出。
 文件 0600；不记录口令、不记录配对码原文（只记是否通过）。
+
+每条带一个 HMAC，串成链：mac_n = HMAC(key, mac_{n-1} || 本条 JSON)。
+
+为什么要有这个：审计日志的价值全在「事后能当证据」。一份纯 JSONL 谁都能
+改一行、删一行、把 exec 的记录抹掉，事后看不出来。加了链之后，改任何一条
+的任何一个字段，那条的 mac 就对不上；删一条，下一条的 prev 就断了。
+密钥和日志分开存在 audit.key（0600），只拿到日志文件推不出 mac。
+
+局限说清楚：有 root 的对手能连密钥一起改，链也挡不住。这一层防的是
+「拿到日志文件但拿不到密钥」的场景——日志被拷走、被同步到云盘、被交给
+第三方分析时，改动会露出来。真要抗 root 得往外发（syslog 远端 / 只追加
+存储），那是部署层面的事，不在这一层。
 """
+import hashlib
+import hmac as _hmac
 import json
 import os
 import time
@@ -10,12 +24,74 @@ import time
 import pairing
 
 PATH = os.path.join(pairing.cfg_dir(), "audit.log")
+KEY_PATH = os.path.join(pairing.cfg_dir(), "audit.key")
+
+_KEY = {"k": None, "mtime": None}
+
+
+def _key():
+    """审计密钥。首次启动生成 32 字节随机数，0600 落盘。"""
+    try:
+        st = os.stat(KEY_PATH)
+        if _KEY["k"] is not None and _KEY["mtime"] == st.st_mtime:
+            return _KEY["k"]
+        with open(KEY_PATH, "rb") as f:
+            k = f.read()
+        if len(k) == 32:
+            _KEY["k"], _KEY["mtime"] = k, st.st_mtime
+            return k
+    except OSError:
+        pass
+    k = os.urandom(32)
+    try:
+        os.makedirs(os.path.dirname(KEY_PATH), exist_ok=True)
+        fd = os.open(KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(k)
+    except OSError:
+        return None
+    _KEY["k"], _KEY["mtime"] = k, os.stat(KEY_PATH).st_mtime
+    return k
+
+
+def _body(rec):
+    """算 mac 时的规范化字节。字段顺序、分隔符、编码全部钉死，
+    否则同一份内容换个 dumps 参数就得到不同的 mac。"""
+    return json.dumps(rec, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def _last_mac():
+    """取上一条的 mac 作为本条的前驱。读不到就当链的起点。"""
+    try:
+        with open(PATH, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 4096))
+            tail = f.read().decode("utf-8", "replace")
+        for ln in reversed(tail.splitlines()):
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                return json.loads(ln).get("mac") or ""
+            except ValueError:
+                return ""
+    except OSError:
+        pass
+    return ""
 
 
 def record(event, peer="", remote="", **extra):
     rec = {"ts": int(time.time()), "event": event,
            "peer": (peer or "")[:16], "remote": remote or ""}
     rec.update({k: v for k, v in extra.items() if v is not None})
+    k = _key()
+    if k:
+        prev = _last_mac()
+        h = _hmac.new(k, (prev + "|").encode("ascii") + _body(rec),
+                      hashlib.sha256).hexdigest()
+        rec["mac"] = h
     line = json.dumps(rec, ensure_ascii=False, sort_keys=True)
     try:
         fd = os.open(PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -24,6 +100,43 @@ def record(event, peer="", remote="", **extra):
     except OSError:
         pass
     return rec
+
+
+def verify():
+    """从头验整条链。返回 (条数, 第一个断点或 None)。
+
+    旧版本写的记录没有 mac，遇到就算「链从这里才开始」，不算篡改——
+    升级前的日志本来就没有保护，事后也没法补。"""
+    k = _key()
+    if not k:
+        return 0, "拿不到审计密钥，无法校验"
+    if not os.path.exists(PATH):
+        return 0, None
+    prev = ""
+    n = 0
+    started = False
+    with open(PATH, encoding="utf-8") as f:
+        for i, ln in enumerate(f, 1):
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+            except ValueError:
+                return n, "第 %d 行不是合法 JSON" % i
+            got = rec.pop("mac", None)
+            if got is None:
+                if not started:
+                    continue            # 升级前的旧记录，跳过
+                return n, "第 %d 行缺 mac（链在此被截断或被删行后拼接）" % i
+            want = _hmac.new(k, (prev + "|").encode("ascii") + _body(rec),
+                             hashlib.sha256).hexdigest()
+            if not _hmac.compare_digest(got, want):
+                return n, "第 %d 行 mac 不符（内容被改过）" % i
+            prev = got
+            started = True
+            n += 1
+    return n, None
 
 
 def read(limit=0):

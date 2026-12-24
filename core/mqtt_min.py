@@ -4,6 +4,8 @@
 
 只做我们要用的几件事：CONNECT / SUBSCRIBE / PUBLISH / PUBACK / PINGREQ。
 """
+import hashlib
+import hmac
 import socket
 import ssl
 import struct
@@ -32,7 +34,7 @@ def _varint(n):
 
 class MQTT:
     def __init__(self, host, port=8883, use_tls=True, client_id=None, keepalive=60,
-                 username=None, password=None, clean=True):
+                 username=None, password=None, clean=True, pin=None, ca_file=None):
         self.host = host
         self.port = port
         self.use_tls = use_tls
@@ -41,6 +43,8 @@ class MQTT:
         self.username = username or None
         self.password = password or None
         self.clean = clean
+        self.pin = (pin or "").replace(":", "").lower()   # 期望的证书 SHA256，空则只做常规校验
+        self.ca_file = ca_file
         self.sock = None
         self.last_ping = 0
         self._pid = 0
@@ -50,8 +54,24 @@ class MQTT:
     def connect(self, timeout=10):
         s = socket.create_connection((self.host, self.port), timeout)
         if self.use_tls:
-            ctx = ssl.create_default_context()
+            if self.ca_file:
+                ctx = ssl.create_default_context(cafile=self.ca_file)
+            else:
+                ctx = ssl.create_default_context()
+            # 默认就是 CERT_REQUIRED + 主机名校验。pin 是再加一道：
+            # 系统 CA 被误签、或者企业中间设备塞了自签根，常规校验都会放行，
+            # 而 pin 只认那一张证书。给了 pin 就一定验，验不过就断。
             s = ctx.wrap_socket(s, server_hostname=self.host)
+            if self.pin:
+                der = s.getpeercert(binary_form=True) or b""
+                got = hashlib.sha256(der).hexdigest()
+                if not hmac.compare_digest(got, self.pin):
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+                    raise RuntimeError("broker 证书指纹不符：期望 %s，实际 %s"
+                                       % (self.pin[:16] + "…", got[:16] + "…"))
         s.settimeout(timeout)
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock = s
