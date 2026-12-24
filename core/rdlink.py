@@ -113,6 +113,20 @@ def _hmac(psk, body):
     return hmac.new(psk.encode("utf-8"), body, hashlib.sha256).digest()
 
 
+def _derive(shared, psk, salt, ceph, spub):
+    """会话密钥派生：ECDH 共享值 + 口令 → 双向各一把。
+
+    salt  = 客户端随包发来的 32 字节随机数 + 双方临时公钥（64 字节），每连接唯一
+    ikm   = ECDH 共享值 + SHA256(口令)，口令以定长形式参与，不泄露口令长度
+    info  = rc4-desktop/v2，和老版本域分离，老版本就算包格式撞上也算不出同一把密钥
+
+    两把密钥分别给 C->S 和 S->C，反射回来的密文用错的密钥解，tag 直接不过。
+    """
+    psk_key = hashlib.sha256(psk.encode("utf-8")).digest()
+    prk = seal.hkdf(shared + psk_key, salt + ceph + spub, KDF_INFO + b"/v2", 64)
+    return prk[:32], prk[32:]
+
+
 def server_handshake(conn, psk, timeout=6.0):
     conn.settimeout(timeout)
     fr = FrameReader()
@@ -124,24 +138,29 @@ def server_handshake(conn, psk, timeout=6.0):
         msgs = fr.feed(d)
         if msgs:
             first = msgs[0]
-    if len(first) != 68 or first[:4] != MAGIC_C:
+    if len(first) < 4 or first[:4] != MAGIC_C:
         raise LinkError("握手包格式不对")
-    ceph = first[4:36]
-    if not hmac.compare_digest(first[36:68], _hmac(psk, first[:36])):
+    if len(first) != 100:
+        raise LinkError("握手包长 %d，只认 100：这个客户端是旧版（v4.7 之前）。"
+                        "密钥协商已升级为「随机盐 + 口令混合 + 双向密钥分离」，"
+                        "三端必须同时升到同一版本" % len(first))
+    ceph, salt = first[4:36], first[36:68]
+    if not hmac.compare_digest(first[68:100], _hmac(psk, first[:68])):
         raise LinkError("握手 MAC 不符：口令不对（或对方没有口令）")
     sk, spub = seal.gen_keypair()
     body = MAGIC_S + spub
-    send_msg(conn, body + _hmac(psk, body + ceph))
+    send_msg(conn, body + _hmac(psk, body + ceph + salt))
     shared = seal.x25519(sk, ceph)
-    key = seal.hkdf(shared, ceph + spub, KDF_INFO, 32)
+    kc, ks = _derive(shared, psk, salt, ceph, spub)
     conn.settimeout(None)
-    return key
+    return kc, ks
 
 
 def client_handshake(conn, psk, timeout=6.0):
     conn.settimeout(timeout)
     sk, cpub = seal.gen_keypair()
-    body = MAGIC_C + cpub
+    salt = os.urandom(32)                       # 每次连接一个新随机盐
+    body = MAGIC_C + cpub + salt
     send_msg(conn, body + _hmac(psk, body))
     fr = FrameReader()
     msgs = []
@@ -155,13 +174,13 @@ def client_handshake(conn, psk, timeout=6.0):
     if len(msg) != 68 or msg[:4] != MAGIC_S:
         raise LinkError("握手应答格式不对")
     spub = msg[4:36]
-    if not hmac.compare_digest(msg[36:68], _hmac(psk, msg[:36] + cpub)):
+    if not hmac.compare_digest(msg[36:68], _hmac(psk, msg[:36] + cpub + salt)):
         raise LinkError("握手应答 MAC 不符：口令不对")
     shared = seal.x25519(sk, spub)
-    key = seal.hkdf(shared, cpub + spub, KDF_INFO, 32)
+    kc, ks = _derive(shared, psk, salt, cpub, spub)
     conn.settimeout(None)
     # 服务端常常把应答和元信息帧一起发过来，剩下的必须交回调用方，不能丢
-    return key, leftover
+    return kc, ks, leftover
 
 
 def _seal(key, aad, plain):
@@ -250,7 +269,7 @@ class DeskServer:
             return line.strip().lower() in ("yes", "y", "是")
         return False
 
-    def _send_exec(self, conn, key, t, payload=b"", rc=0, out="", err=""):
+    def _send_exec(self, conn, ks, t, payload=b"", rc=0, out="", err=""):
         if t == T_EXEC_DENY:
             body = bytes([t]) + (payload or b"")
         else:
@@ -258,11 +277,11 @@ class DeskServer:
             eb = err.encode("utf-8", "replace")[:EXEC_MAX_OUT]
             body = bytes([t]) + struct.pack(">iI", int(rc), len(ob)) + ob + eb
         try:
-            send_msg(conn, _seal(key, AAD_S2C, body))
+            send_msg(conn, _seal(ks, AAD_S2C, body))
         except OSError:
             pass
 
-    def _handle_exec(self, conn, key, cmd):
+    def _handle_exec(self, conn, kc, ks, cmd):
         import audit
         import execgate
         self.stats["exec"] += 1
@@ -273,20 +292,20 @@ class DeskServer:
 
         if verdict == "off":
             self.stats["exec_deny"] += 1
-            self._send_exec(conn, key, T_EXEC_DENY,
+            self._send_exec(conn, ks, T_EXEC_DENY,
                             "本机没开 exec 通道（--exec off）".encode())
             audit.record("exec.deny", detail=("通道未开：%s" % cmd)[:160])
             return
         if verdict == "deny":
             self.stats["exec_deny"] += 1
-            self._send_exec(conn, key, T_EXEC_DENY, why.encode())
+            self._send_exec(conn, ks, T_EXEC_DENY, why.encode())
             audit.record("exec.deny", detail=("%s ← %s" % (why, cmd))[:160])
             if self.console is not None:
                 self.console.denied(cmd, why)
             return
         if verdict == "ask" and not self._ask_human(cmd, why):
             self.stats["exec_deny"] += 1
-            self._send_exec(conn, key, T_EXEC_DENY,
+            self._send_exec(conn, ks, T_EXEC_DENY,
                             ("本机没人放行（%s）" % why).encode())
             audit.record("exec.deny", detail=("无人放行：%s" % cmd)[:160])
             if self.console is not None:
@@ -297,7 +316,7 @@ class DeskServer:
         audit.record("exec.run", detail=("%s → rc=%d" % (cmd, rc))[:160])
         if self.console is not None:
             self.console.out_of("(rc=%d) %s" % (rc, (out or errout or "（无输出）")))
-        self._send_exec(conn, key, T_STDOUT, rc=rc, out=out, err=errout)
+        self._send_exec(conn, ks, T_STDOUT, rc=rc, out=out, err=errout)
 
     def serve_forever(self, stop=None):
         if self._screen_in is not None:
@@ -366,7 +385,7 @@ class DeskServer:
             self._log("退出，统计 %s" % self.stats)
 
     # ------------------------------------------------------------ 配对（M1）
-    def _recv1(self, conn, key, want, timeout=70.0):
+    def _recv1(self, conn, kc, want, timeout=70.0):
         """在配对阶段收一条指定类型的消息。"""
         fr = FrameReader()
         conn.settimeout(timeout)
@@ -377,7 +396,7 @@ class DeskServer:
                     return None
                 for blob in fr.feed(d):
                     try:
-                        plain = _open(key, AAD_C2S, blob)
+                        plain = _open(kc, AAD_C2S, blob)
                     except ValueError:
                         continue
                     if plain and plain[0] == want:
@@ -385,7 +404,7 @@ class DeskServer:
         finally:
             conn.settimeout(None)
 
-    def _pair(self, conn, key):
+    def _pair(self, conn, kc, ks):
         """握手之后、发元信息之前：证明设备身份，并确认这台机器同意被控。
 
         token 过了只说明能连上来。能不能操作这台机器，要本机点头。
@@ -394,14 +413,14 @@ class DeskServer:
         import pairing
         sk, _ = pairing.identity()
         nonce = os.urandom(16)
-        send_msg(conn, _seal(key, AAD_S2C,
+        send_msg(conn, _seal(ks, AAD_S2C,
                              bytes([T_PAIR_HELLO]) + pairing.pub_of(sk) + nonce))
-        m = self._recv1(conn, key, T_PAIR_PROOF)
+        m = self._recv1(conn, kc, T_PAIR_PROOF)
         if m is None:
             raise LinkError("对端没有回应配对请求")
         cpub, prf = m[1:33], m[33:65]
         if len(prf) != 32 or not pairing.verify(cpub, sk, nonce, prf):
-            send_msg(conn, _seal(key, AAD_S2C,
+            send_msg(conn, _seal(ks, AAD_S2C,
                                  bytes([T_PAIR_DENY]) + "配对证明不通过".encode()))
             audit.record("pair.deny", peer=cpub.hex(), detail="配对证明不通过")
             raise LinkError("配对证明不通过：对端不持有该设备长期私钥")
@@ -409,7 +428,7 @@ class DeskServer:
         if pairing.is_paired(h):
             pairing.touch(h)
             audit.record("pair.recheck", peer=h, remote="")
-            send_msg(conn, _seal(key, AAD_S2C, bytes([T_PAIR_OK])))
+            send_msg(conn, _seal(ks, AAD_S2C, bytes([T_PAIR_OK])))
             self._log("配对复核通过：已授权设备 %s…" % h[:16])
             return
         code = pairing.code_for(h, sk)
@@ -421,33 +440,33 @@ class DeskServer:
                 self._on_pair(h, code)
             except Exception:
                 pass
-        send_msg(conn, _seal(key, AAD_S2C, bytes([T_PAIR_CODE])))
+        send_msg(conn, _seal(ks, AAD_S2C, bytes([T_PAIR_CODE])))
         for i in range(3):
-            m = self._recv1(conn, key, T_PAIR_CODE_IN, timeout=self.pair_ttl)
+            m = self._recv1(conn, kc, T_PAIR_CODE_IN, timeout=self.pair_ttl)
             if m is None:
                 break
             if pairing.check_code(h, m[1:].decode("ascii", "replace")):
                 pairing.add(h, "")
                 audit.record("pair.ok", peer=h, detail="本机确认通过")
-                send_msg(conn, _seal(key, AAD_S2C, bytes([T_PAIR_OK])))
+                send_msg(conn, _seal(ks, AAD_S2C, bytes([T_PAIR_OK])))
                 self._log("配对成功，已写入 peers：%s…" % h[:16])
                 return
             self._log("配对码不对，还剩 %d 次" % (3 - i - 1))
-            send_msg(conn, _seal(key, AAD_S2C, bytes([T_PAIR_CODE])))
+            send_msg(conn, _seal(ks, AAD_S2C, bytes([T_PAIR_CODE])))
         audit.record("pair.deny", peer=h, detail="配对码错误或超时")
-        send_msg(conn, _seal(key, AAD_S2C,
+        send_msg(conn, _seal(ks, AAD_S2C,
                              bytes([T_PAIR_DENY]) + "配对码错误或超时".encode()))
         raise LinkError("配对被拒：本机没有完成确认，控制权不成立")
 
     def _session(self, conn, addr, stop):
-        key = server_handshake(conn, self.psk)
-        self._log("握手完成，会话密钥已协商（AEAD 已开）")
-        self._pair(conn, key)
+        kc, ks = server_handshake(conn, self.psk)
+        self._log("握手完成，会话密钥已协商（SRC 盐 + 口令混合 + 双向密钥）")
+        self._pair(conn, kc, ks)
         meta = json.dumps({"w": self.screen.width, "h": self.screen.height,
                            "tile": self.tile, "fps": self.fps,
                            "quality": self.quality, "proto": "rc4-desktop",
                            "name": socket.gethostname()}).encode()
-        send_msg(conn, _seal(key, AAD_S2C, b"\x01" + meta))
+        send_msg(conn, _seal(ks, AAD_S2C, b"\x01" + meta))
         if self.pause_level in (1, 2):
             raise LinkError("本机已暂停（%d 级），先 resume 再连" % self.pause_level)
         fr = FrameReader()
@@ -470,12 +489,12 @@ class DeskServer:
                     return
                 for blob in fr.feed(d):
                     try:
-                        plain = _open(key, AAD_C2S, blob)
+                        plain = _open(kc, AAD_C2S, blob)
                     except ValueError as e:
                         self._log("事件解密失败，丢弃：%s" % e)
                         continue
                     if plain and plain[0] == T_EXEC:
-                        self._handle_exec(conn, key,
+                        self._handle_exec(conn, kc, ks,
                                           plain[1:].decode("utf-8", "replace"))
                     else:
                         self._apply(plain)
@@ -485,7 +504,7 @@ class DeskServer:
                 try:
                     pkt = (self.screen.frame_damage(self.quality) if self.use_damage
                            else self.screen.frame(self.quality))
-                    send_msg(conn, _seal(key, AAD_S2C, b"\x02" + pkt))
+                    send_msg(conn, _seal(ks, AAD_S2C, b"\x02" + pkt))
                     self.stats["frames"] += 1
                     self.stats["bytes"] += len(pkt)
                 except OSError:
@@ -527,7 +546,8 @@ class DeskClient:
         self.port = port
         self.timeout = timeout
         self.sock = None
-        self.skey = None          # 会话密钥（原来叫 self.key，把 key() 方法遮蔽了）
+        self.kc = None            # 发（C->S）方向的密钥
+        self.ks = None            # 收（S->C）方向的密钥
         self.pair_code = pair_code
         self.pair_ident = pair_ident
         self.meta = {}
@@ -539,10 +559,10 @@ class DeskClient:
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         s.settimeout(self.timeout)
         self.sock = s
-        self.skey, leftover = client_handshake(s, self.psk)
+        self.kc, self.ks, leftover = client_handshake(s, self.psk)
         leftover = self._pair_step(s, leftover)
         for blob in leftover:
-            plain = _open(self.skey, AAD_S2C, blob)
+            plain = _open(self.ks, AAD_S2C, blob)
             if plain[0] == 0x01:
                 self.meta = json.loads(plain[1:].decode())
         while not self.meta:
@@ -553,7 +573,7 @@ class DeskClient:
             if not d:
                 raise LinkError("对端在发元信息前断开")
             for blob in self.fr.feed(d):
-                plain = _open(self.skey, AAD_S2C, blob)
+                plain = _open(self.ks, AAD_S2C, blob)
                 if plain[0] == 0x01:
                     self.meta = json.loads(plain[1:].decode())
         s.settimeout(None)
@@ -576,7 +596,7 @@ class DeskClient:
             while blobs:
                 blob = blobs.pop(0)
                 try:
-                    plain = _open(self.skey, AAD_S2C, blob)
+                    plain = _open(self.ks, AAD_S2C, blob)
                 except ValueError:
                     continue
                 t = plain[0]
@@ -602,7 +622,7 @@ class DeskClient:
             blobs.extend(fr.feed(d))
 
     def _send(self, plain):
-        send_msg(self.sock, _seal(self.skey, AAD_C2S, plain))
+        send_msg(self.sock, _seal(self.kc, AAD_C2S, plain))
 
     def move(self, x, y):
         self._send(b"\x10" + struct.pack(">HH", int(x), int(y)))
@@ -637,7 +657,7 @@ class DeskClient:
         wire = 0
         for blob in self.fr.feed(d):
             wire += len(blob)
-            plain = _open(self.skey, AAD_S2C, blob)
+            plain = _open(self.ks, AAD_S2C, blob)
             if plain[0] == 0x02:
                 w, h, rgb = framed.decode_frame(plain[1:], self.prev)
                 self.prev = rgb
@@ -662,7 +682,7 @@ class DeskClient:
             if not d:
                 raise LinkError("对端在回命令结果之前断开了")
             for blob in self.fr.feed(d):
-                plain = _open(self.skey, AAD_S2C, blob)
+                plain = _open(self.ks, AAD_S2C, blob)
                 if not plain:
                     continue
                 t = plain[0]
