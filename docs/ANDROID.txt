@@ -55,3 +55,14 @@ Termux 下：
 serve 起来后用 termux-notification 发常驻通知（--ongoing --priority high），
 通知栏下拉可见、带端口，长按可停。
 --notice 默认 on；Termux 没有 termux-notification 时会警告"无人可见"。
+
+走 MQTT（TCP 直连不通时用）
+---------------------------
+家用宽带 / 公司 NAT / 只放行出站 443 的网络，TCP 直连打不通。加 --broker 就不开端口：
+    serve  --broker broker.emqx.io --broker-port 1883 --no-broker-tls --token-file token.txt
+    client --broker broker.emqx.io --broker-port 1883 --no-broker-tls --token-stdin
+默认 8883 且走 TLS；明文 1883 必须显式 --no-broker-tls。broker 要账号用
+--mqtt-user + --mqtt-pass-file（别用 --mqtt-pass，会进 ps）。
+加密链路一行没改：两端各架 socketpair 当接缝，MQTT 收到的字节写进去，
+rdlink 当普通 socket 读（core/mqttlink.py）。topic 是 HMAC(口令)[:8]，
+不是口令本身。MQTT 模式下没有按来源 IP 的口令锁，只剩全局软降速。

@@ -1,4 +1,4 @@
-# remote-cmd v5.5
+# remote-cmd v5.6
 
 三端（Windows / Linux / Android）远程控制：命令行 + 远程桌面互控。
 **只用于你本人拥有的设备之间互控。** 给别人的机器装不在授权范围内。
@@ -245,6 +245,62 @@ python3 rdlink.py client --host 1.2.3.4 --port 7901 --token-stdin \
 ```
 
 退出码、stdout、stderr 会分开回显；被拒时打印拒绝原因，退出码 4。
+
+## 走 MQTT（TCP 直连不通的时候）
+
+家用宽带、公司 NAT、只有出站 443 能动的地方，TCP 直连是打不通的。
+加 `--broker` 就不开端口了，两端都主动连 broker，在它上面汇合：
+
+```bash
+# 被控端
+python3 rdlink.py serve --broker broker.emqx.io --broker-port 1883 --no-broker-tls \
+    --fps 20 --token-file ~/.rc-token
+
+# 控制端（填同一个 broker、同一个口令）
+python3 rdlink.py client --broker broker.emqx.io --broker-port 1883 --no-broker-tls \
+    --token-stdin --exec "systemctl status nginx"
+```
+
+默认 `--broker-port 8883` 且走 TLS；明文 1883 要显式写 `--no-broker-tls`。
+broker 要账号就给 `--mqtt-user`，密码走 `--mqtt-pass-file`（别用 `--mqtt-pass`，
+它会进 `ps`）。
+
+**这不是另一套协议。** MQTT 上面跑的仍然是完整的加密链路：SPAKE2 口令协商、
+ML-KEM-768 抗量子、双向密钥分离、计数器 nonce、填桶、换钥、帧流、输入事件、
+exec 通道，一行没改。做法是在两端各架一个 `socketpair` 当接缝，MQTT 收到的
+字节写进一端，`rdlink` 从另一端当普通 socket 读（`core/mqttlink.py`）。
+
+```
+控制端                                    被控端
+  MqttPipe                                  MqttPipe
+   ├ 订阅 rc/<room>/s2c/<sid>    ┌─ broker ─┐  订阅 rc/<room>/c2s/<sid>
+   ├ 发布 rc/<room>/c2s/<sid>    └──────────┘  发布 rc/<room>/s2c/<sid>
+   └ socketpair.b ← 当 conn 用                └ socketpair.b ← 当 conn 用
+```
+
+`<room>` 不是口令本身，是 `HMAC-SHA256(口令, "rc4-mqtt-room")[:8]` 的十六进制。
+不同口令落在不同命名空间，topic 泄漏也推不出口令。控制端先往
+`rc/<room>/knock` 发一条 `{"sid": ...}` 敲门，被控端收到才为这个 sid 建管道，
+建好后回一条空的 ready，控制端等到 ready 才发握手包——顺序反了就会两边
+各等各的到超时。
+
+三条要注意的：
+
+1. **QoS 用 1，不是 0。** 丢一条 MQTT 消息 = 丢一整个带长度前缀的 AEAD 帧。
+   画面帧丢了下一帧能补，握手包丢了就是连不上。QoS 1 是「至少一次」，
+   会重复投递，所以按报文标识做了滑动窗口去重——重复的帧喂进去会被
+   计数器 nonce 当序号错乱直接断链。
+2. **MQTT 模式下没有按来源 IP 的口令锁。** 隧道里所有控制端都是从 broker
+   那一个连接进来的，对端地址一律是 broker。按 IP 分桶会把所有人捆成
+   一个桶，一个人错 10 次全网锁 30 秒——那是给攻击者递刀。这一层只剩下
+   全局软降速，真正的第一道闸是 topic 派生：不知道口令算不出 room，
+   连敲门都敲不到。
+3. **一条管道一条 MQTT 连接。** `mqtt_min` 是单 socket 单读者，监听和管道
+   共用一条连接会让两个线程抢 PUBLISH，敲门线程抢走握手包、管道线程抢走
+   敲门。所以监听一条，每条管道自己再开一条。
+
+带宽：一帧 1920×1080 轻量档约 6–9 KB，20 fps 约 150 KB/s；broker 单条消息
+上限一般 256 KB 以上，单帧远低于这个数，不用拆包。
 
 ## 校验下载包（S4）
 

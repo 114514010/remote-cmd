@@ -314,7 +314,8 @@ class DeskServer:
                  quality="light", tile=64, display=None, verbose=True,
                  use_damage=True, use_shm=True, screen=None, inp=None,
                  on_pair=None, pair_ttl=60.0,
-                 exec_policy="off", console=None, rekey_every=600.0):
+                 exec_policy="off", console=None, rekey_every=600.0,
+                 mqtt=None):
         if not psk:
             raise LinkError("没有口令就不给开桌面（拒绝启动）")
         self.psk = psk
@@ -341,6 +342,8 @@ class DeskServer:
         self.rekey_every = float(rekey_every)   # 定期换钥间隔（秒），0 = 只换一次
         self.pause_level = 0             # 0 正常 / 1 断会话 / 2 全面冻结 / 3 只冻结输入画面
         self._stop_ev = None
+        self.mqtt = mqtt                 # (host, port, tls, user, pwd) 或 None
+        self._listener = None
 
         # 并发：一个会话一个线程。以前是串行的——一条不发数据的空连接
         # 就能把后面所有正常连接堵在 accept 里，等到握手超时才放行。
@@ -470,14 +473,27 @@ class DeskServer:
         self.inp = self._inp_in or (x11input.X11Input(self.display) if x11input else None)
         if self.inp is None:
             raise LinkError("没有可用的输入注入后端")
-        ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        ls.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        ls.bind((self.bind, self.port))
-        ls.listen(4)
-        self._log("监听 %s:%d  %dx%d  fps=%.1f quality=%s  抓屏=%s"
-                  % (self.bind, self.port, self.screen.width, self.screen.height,
-                     self.fps, self.quality, self.backend))
+        ls = None
+        if self.mqtt:
+            import mqttlink
+            host, mport, tls, user, pwd = self.mqtt
+            m = mqttlink.make_mqtt(host, mport, use_tls=tls, user=user, pwd=pwd)
+            room = mqttlink.room_of(self.psk, "desktop")
+            self._listener = mqttlink.MqttListener(
+                m, room, verbose=self.verbose,
+                broker_cfg=(host, mport, tls, user, pwd))
+            self._log("走 MQTT 隧道：broker=%s:%d tls=%s room=%s  %dx%d  fps=%.1f 抓屏=%s"
+                      % (host, mport, tls, room, self.screen.width,
+                         self.screen.height, self.fps, self.backend))
+        else:
+            ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            ls.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            ls.bind((self.bind, self.port))
+            ls.listen(4)
+            self._log("监听 %s:%d  %dx%d  fps=%.1f quality=%s  抓屏=%s"
+                      % (self.bind, self.port, self.screen.width, self.screen.height,
+                         self.fps, self.quality, self.backend))
         self._stop_ev = stop
         try:
             while True:
@@ -486,19 +502,32 @@ class DeskServer:
                 if self.pause_level == 2:
                     time.sleep(0.2)      # 全面冻结：连 accept 都不做
                     continue
-                r, _, _ = select.select([ls], [], [], 0.5)
-                if not r:
-                    continue
-                conn, addr = ls.accept()
+                if ls is None:
+                    conn, addr = self._listener.accept(timeout=0.5)
+                    if conn is None:
+                        continue
+                else:
+                    r, _, _ = select.select([ls], [], [], 0.5)
+                    if not r:
+                        continue
+                    conn, addr = ls.accept()
                 import audit
                 import pairing
-                rmt = "%s:%d" % (addr[0], addr[1])
+                if isinstance(addr[1], int):
+                    rmt = "%s:%d" % (addr[0], addr[1])
+                else:
+                    rmt = "%s/%s" % (addr[0], addr[1])
+                # MQTT 隧道里没有「来源 IP」这个概念：所有控制端都是从 broker
+                # 那一个连接进来的，对端地址一律是 broker。按 IP 分桶会把所有
+                # 人捆成一个桶，一个人错 10 次全网锁 30 秒——那是给攻击者递刀。
+                # 所以 MQTT 模式只保留全局软降速，不做 per-source 锁。
+                src_key = addr[0] if isinstance(addr[1], int) else ""
                 sdelay = pairing.soft_delay()
                 if sdelay > 0:
                     self._log("全局口令错 %d 次/分钟，新连接先等 %.1f 秒"
                               % (pairing.global_rate(), sdelay))
                     time.sleep(sdelay)
-                aleft = pairing.auth_locked(addr[0])
+                aleft = pairing.auth_locked(src_key) if src_key else 0
                 if aleft > 0:
                     self._log("口令连续错 %d 次，%s 还要 %d 秒才能再连"
                               % (pairing._AUTH_MAX, addr[0], int(aleft)))
@@ -521,7 +550,7 @@ class DeskServer:
                     except OSError:
                         pass
                     continue
-                self._log("连入 %s:%d，开始握手" % addr)
+                self._log("连入 %s，开始握手" % rmt)
                 t_start = time.time()
                 audit.record("session.start", remote=rmt)
                 # 一个会话一个线程：以前串行处理，一条只连不发数据的连接
@@ -534,7 +563,10 @@ class DeskServer:
                 self._threads.append(th)
                 continue
         finally:
-            ls.close()
+            if ls is not None:
+                ls.close()
+            if self._listener is not None:
+                self._listener.close()
             if self.screen:
                 self.screen.close()
             if self.inp:
@@ -703,9 +735,11 @@ class DeskServer:
         try:
             kc, ks, pending = server_handshake(conn, self.psk)
         except LinkError:
-            pairing.auth_fail(addr[0])     # 口令错 / 半路断开，都算一次
+            if isinstance(addr[1], int):    # MQTT 模式没有可信来源标识，只在本地记
+                pairing.auth_fail(addr[0])
             raise
-        pairing.auth_ok(addr[0])
+        if isinstance(addr[1], int):
+            pairing.auth_ok(addr[0])
 
         with self._lock:
             self._sid_seq += 1
@@ -826,9 +860,11 @@ class DeskServer:
 
 # ------------------------------------------------------------- 客户端
 class DeskClient:
-    def __init__(self, psk, host="127.0.0.1", port=7901, timeout=8.0, pair_code=None, pair_ident=None):
+    def __init__(self, psk, host="127.0.0.1", port=7901, timeout=8.0,
+                 pair_code=None, pair_ident=None, mqtt=None):
         if not psk:
             raise LinkError("没有口令连不上")
+        self.mqtt = mqtt        # 给了就走 MQTT 隧道，不给还是 TCP 直连
         self.psk = psk
         self.host = host
         self.port = port
@@ -844,8 +880,17 @@ class DeskClient:
         self.fr = FrameReader()
 
     def connect(self):
-        s = socket.create_connection((self.host, self.port), timeout=self.timeout)
-        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if self.mqtt:
+            import mqttlink
+            host, port, tls, user, pwd = self.mqtt
+            m = mqttlink.make_mqtt(host, port, use_tls=tls, user=user, pwd=pwd,
+                                   timeout=self.timeout)
+            room = mqttlink.room_of(self.psk, "desktop")
+            s = mqttlink.MqttConnector(m, room).connect(timeout=self.timeout)
+            self._mqtt_client = m
+        else:
+            s = socket.create_connection((self.host, self.port), timeout=self.timeout)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         s.settimeout(self.timeout)
         self.sock = s
         self.kc, self.ks, leftover = client_handshake(s, self.psk)
@@ -1014,6 +1059,7 @@ class DeskClient:
             raise LinkError("还没连上，先 connect()")
         self._send(bytes([T_EXEC]) + cmd.encode("utf-8"))
         deadline = time.time() + (timeout if timeout else max(60.0, self.timeout))
+        result = None
         while time.time() < deadline:
             r, _, _ = select.select([self.sock], [], [], 0.3)
             if not r:
@@ -1021,6 +1067,10 @@ class DeskClient:
             d = self.sock.recv(1 << 20)
             if not d:
                 raise LinkError("对端在回命令结果之前断开了")
+            # 必须把 feed 吐出来的每一帧都过一遍 ks.open，不能拿到结果就
+            # return：一次 recv 常一次带进好几帧（结算帧后面往往还跟着画面帧），
+            # feed 已经把字节从缓冲里删了，漏掉的那几帧不会再来，但它们的
+            # 序号位置仍然被服务端占了——下一次 open 就报「序号不符」。
             for blob in self.fr.feed(d):
                 plain = self.ks.open(AAD_S2C, blob)
                 if not plain:
@@ -1033,12 +1083,16 @@ class DeskClient:
                     rc = struct.unpack(">i", plain[1:5])[0]
                     n = struct.unpack(">I", plain[5:9])[0]
                     out = plain[9:9 + n].decode("utf-8", "replace")
-                    return rc, out, plain[9 + n:].decode("utf-8", "replace")
+                    result = (rc, out, plain[9 + n:].decode("utf-8", "replace"))
+                    continue
                 if t == T_EXEC_DENY:
-                    return None, "", plain[1:].decode("utf-8", "replace")
+                    result = (None, "", plain[1:].decode("utf-8", "replace"))
+                    continue
                 if t == 0x02:
                     w, h, rgb = framed.decode_frame(plain[1:], self.prev)
                     self.prev = rgb
+            if result is not None:
+                return result
         raise LinkError("等命令结果超时了")
 
     def close(self):
@@ -1221,10 +1275,19 @@ def serve(a):
     if rc:
         return rc
 
+    mqtt_cfg = None
+    if getattr(a, "broker", ""):
+        mpw = a.mqtt_pass
+        if getattr(a, "mqtt_pass_file", ""):
+            with open(a.mqtt_pass_file, encoding="utf-8") as f:
+                mpw = f.read().strip()
+        mqtt_cfg = (a.broker, a.broker_port, a.broker_tls,
+                    a.mqtt_user or None, mpw or None)
+
     srv = DeskServer(a.token, bind=a.bind, port=a.port, fps=a.fps,
                      quality=a.quality, tile=a.tile,
                      use_damage=a.damage, use_shm=a.shm,
-                     exec_policy=policy)
+                     exec_policy=policy, mqtt=mqtt_cfg)
 
     if mode == "console":
         c = console.Console(srv)
@@ -1256,6 +1319,16 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="mode", required=True)
     s1 = sub.add_parser("serve")
+    s1.add_argument("--broker", default="",
+                    help="走 MQTT 隧道：broker 主机名。给了就不再监听端口，"
+                         "控制端和被控端都主动连 broker，适合 TCP 直连不通的网络")
+    s1.add_argument("--broker-port", type=int, default=8883)
+    s1.add_argument("--broker-tls", dest="broker_tls", action="store_true", default=True)
+    s1.add_argument("--no-broker-tls", dest="broker_tls", action="store_false")
+    s1.add_argument("--mqtt-user", default="")
+    s1.add_argument("--mqtt-pass", default="",
+                    help="broker 密码。会进 ps，生产请用 --mqtt-pass-file")
+    s1.add_argument("--mqtt-pass-file", default="")
     s1.add_argument("--port", type=int, default=7901)
     s1.add_argument("--bind", default="127.0.0.1")
     s1.add_argument("--token", default="")
@@ -1281,6 +1354,14 @@ def main():
     s1.add_argument("--_daemon_child", action="store_true", help=argparse.SUPPRESS)
     s1.set_defaults(run_mode=None)
     s2 = sub.add_parser("client")
+    s2.add_argument("--broker", default="",
+                    help="走 MQTT 隧道：broker 主机名（和被控端填同一个）")
+    s2.add_argument("--broker-port", type=int, default=8883)
+    s2.add_argument("--broker-tls", dest="broker_tls", action="store_true", default=True)
+    s2.add_argument("--no-broker-tls", dest="broker_tls", action="store_false")
+    s2.add_argument("--mqtt-user", default="")
+    s2.add_argument("--mqtt-pass", default="")
+    s2.add_argument("--mqtt-pass-file", default="")
     s2.add_argument("--host", default="127.0.0.1")
     s2.add_argument("--port", type=int, default=7901)
     s2.add_argument("--token", default="")
@@ -1302,7 +1383,15 @@ def main():
     if a.mode == "serve":
         return serve(a)
     elif a.mode == "client":
-        c = DeskClient(a.token, a.host, a.port, pair_code=a.pair_code)
+        cmq = None
+        if getattr(a, "broker", ""):
+            mpw = a.mqtt_pass
+            if getattr(a, "mqtt_pass_file", ""):
+                with open(a.mqtt_pass_file, encoding="utf-8") as f:
+                    mpw = f.read().strip()
+            cmq = (a.broker, a.broker_port, a.broker_tls,
+                   a.mqtt_user or None, mpw or None)
+        c = DeskClient(a.token, a.host, a.port, pair_code=a.pair_code, mqtt=cmq)
         print("meta:", c.connect())
         if getattr(a, "exec_cmd", ""):
             rc, out, errout = c.exec_cmd(a.exec_cmd)

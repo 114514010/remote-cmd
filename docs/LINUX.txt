@@ -99,6 +99,23 @@ root 下会拒绝安装，这是故意的。
               --token-stdin --exec "systemctl status nginx"
   退出码 / stdout / stderr 分开回显；被拒时打印原因，退出码 4。
 
+九、走 MQTT（TCP 直连不通时用）
+  家用宽带 / 公司 NAT / 只放行出站 443 的网络，TCP 直连是打不通的。
+  加 --broker 就不开端口，两端都主动连 broker：
+      被控端：rdlink.py serve --broker broker.emqx.io --broker-port 1883 \
+                  --no-broker-tls --token-file ~/.rc-token
+      控制端：rdlink.py client --broker broker.emqx.io --broker-port 1883 \
+                  --no-broker-tls --token-stdin
+  默认端口 8883 且走 TLS；明文 1883 必须显式 --no-broker-tls。
+  broker 要账号：--mqtt-user + --mqtt-pass-file（别用 --mqtt-pass，会进 ps）。
+  加密链路完全不变：SPAKE2 + ML-KEM-768 + 双向密钥 + 计数器 nonce + 换钥，
+  一行没改；做法是两端各架 socketpair 当接缝，MQTT 收到的字节写进去，
+  rdlink 当普通 socket 读（core/mqttlink.py）。
+  topic 是 HMAC(口令)[:8]，不是口令本身；控制端先往 <room>/knock 敲门，
+  被控端建好管道回一条 ready，控制端等到才发握手包。
+  MQTT 模式下没有按来源 IP 的口令锁（隧道里所有对端都是 broker），
+  只剩全局软降速；第一道闸是 topic 派生——算不出 room 就敲不到门。
+
 
 开机自启 + 强制可见提示
 -----------------------
