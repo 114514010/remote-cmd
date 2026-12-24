@@ -1,0 +1,242 @@
+"""pairing.py —— 配对授权（M1）
+
+token 只是「传输层准入」。控制权必须由被控端本机确认才产生。
+配对绑的是设备长期公钥，不是口令：口令泄露也进不来，除非本机亲手放行。
+
+证明方式（零依赖，X25519 对称性）：
+    shared = X25519(我的长期私钥, 对方长期公钥)          # 双方算出同一个值
+    k      = HKDF(shared, salt=nonce, info="rc4-pair")
+    proof  = HMAC(k, 我的长期公钥)
+nonce 每次会话随机 → proof 绑定本次会话，不能重放。
+
+落盘（全部 0600）：
+    ~/.config/remote-cmd/device.id     32 hex，被控端唯一身份
+    ~/.config/remote-cmd/device.key    32 B 长期私钥，不出本机
+    ~/.config/remote-cmd/peers.json    已授权的对端公钥列表
+"""
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+
+import seal
+
+NAME = "remote-cmd"
+INFO = b"rc4-pair"
+CODE_MOD = 1000000
+
+
+# ----------------------------------------------------------------- 存储
+def cfg_dir():
+    d = os.path.join(os.path.expanduser("~"), ".config", NAME)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+def _p(*parts):
+    return os.path.join(cfg_dir(), *parts)
+
+
+def _write0600(path, data):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def device_id():
+    p = _p("device.id")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            v = f.read().strip()
+        if v:
+            return v
+    v = secrets.token_hex(16)
+    _write0600(p, v)
+    return v
+
+
+_IDENT = None
+
+
+def identity():
+    """返回 (长期私钥 32B, 长期公钥 32B)。首次调用生成并落盘。"""
+    global _IDENT
+    if _IDENT is not None:
+        return _IDENT
+    p = _p("device.key")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            sk = bytes.fromhex(f.read().strip())
+        if len(sk) != 32:
+            raise ValueError("device.key 长度不对：%d" % len(sk))
+    else:
+        sk = os.urandom(32)
+        _write0600(p, sk.hex())
+    _IDENT = (sk, seal.x25519_base(sk))
+    return _IDENT
+
+
+def pub_of(sk):
+    return seal.x25519_base(sk)
+
+
+# ----------------------------------------------------------------- 证明
+def _k(shared, nonce):
+    return seal.hkdf(shared, nonce, INFO, 32)
+
+
+def proof(my_sk, peer_pub, nonce):
+    """算出「我持有这把长期私钥」的证明。"""
+    shared = seal.x25519(my_sk, peer_pub)
+    return hmac.new(_k(shared, nonce), pub_of(my_sk), hashlib.sha256).digest()
+
+
+def verify(peer_pub, my_sk, nonce, got):
+    """校验对方的 proof。
+
+    shared 两边相同（X25519 对称），但 HMAC 的 message 必须是「发送方的公钥」——
+    本端看到的就是 peer_pub，所以这里用 peer_pub，不能复用 proof() 的写法。
+    """
+    shared = seal.x25519(my_sk, peer_pub)
+    want = hmac.new(_k(shared, nonce), peer_pub, hashlib.sha256).digest()
+    return hmac.compare_digest(want, got)
+
+
+def code_for(peer_pub, my_sk=None):
+    """6 位配对码：被控端显示，控制端输入。确定性，双方得到同一个数。"""
+    sk = my_sk or identity()[0]
+    if isinstance(peer_pub, str):
+        peer_pub = bytes.fromhex(peer_pub)
+    d = hmac.new(sk, b"code" + peer_pub, hashlib.sha256).digest()
+    return "%06d" % (int.from_bytes(d[:8], "big") % CODE_MOD)
+
+
+# ----------------------------------------------------------------- 对端库
+def _peers_path():
+    return _p("peers.json")
+
+
+def peers():
+    p = _peers_path()
+    if not os.path.exists(p):
+        return {"peers": []}
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d.get("peers"), list):
+            raise ValueError("peers 不是数组")
+        return d
+    except (ValueError, OSError):
+        return {"peers": []}
+
+
+def _save(d):
+    _write0600(_peers_path(), json.dumps(d, ensure_ascii=False, indent=1, sort_keys=True))
+
+
+def find(pub_hex):
+    for x in peers()["peers"]:
+        if x.get("pub") == pub_hex:
+            return x
+    return None
+
+
+def is_paired(pub_hex):
+    return find(pub_hex) is not None
+
+
+def add(pub_hex, label=""):
+    d = peers()
+    now = int(time.time())
+    for x in d["peers"]:
+        if x.get("pub") == pub_hex:
+            x["label"] = label or x.get("label", "")
+            x["last_seen"] = now
+            _save(d)
+            return x
+    rec = {"id": secrets.token_hex(6), "pub": pub_hex, "label": label or "",
+           "added": now, "last_seen": now}
+    d["peers"].append(rec)
+    _save(d)
+    return rec
+
+
+def touch(pub_hex):
+    d = peers()
+    for x in d["peers"]:
+        if x.get("pub") == pub_hex:
+            x["last_seen"] = int(time.time())
+            _save(d)
+            return True
+    return False
+
+
+def remove(key):
+    """按 id 或 pub 前缀撤销。返回被删条数。撤销后下次连接立即失效（每次连接重读文件）。"""
+    d = peers()
+    keep, n = [], 0
+    for x in d["peers"]:
+        if x.get("id") == key or x.get("pub", "").startswith(key):
+            n += 1
+        else:
+            keep.append(x)
+    if n:
+        d["peers"] = keep
+        _save(d)
+    return n
+
+
+def listing():
+    return peers()["peers"]
+
+
+def check_code(peer_pub, got):
+    return hmac.compare_digest(code_for(peer_pub), (got or "").strip())
+
+
+# ----------------------------------------------------------------- CLI
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="配对管理")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("id")
+    sub.add_parser("list")
+    r = sub.add_parser("remove")
+    r.add_argument("key", help="peer id 或 pub 前缀")
+    a = ap.parse_args()
+
+    if a.cmd == "id":
+        sk, pub = identity()
+        print("device_id : %s" % device_id())
+        print("pub       : %s" % pub.hex())
+        print("key 文件  : %s" % _p("device.key"))
+        return 0
+    if a.cmd == "list":
+        ls = listing()
+        if not ls:
+            print("没有任何已配对设备")
+            return 0
+        for x in ls:
+            print("%s  %s  %s  added=%d  last=%d"
+                  % (x.get("id"), x.get("pub", "")[:16] + "…",
+                     x.get("label") or "-", x.get("added", 0), x.get("last_seen", 0)))
+        return 0
+    n = remove(a.key)
+    print("撤销 %d 条" % n if n else "没找到匹配的对端")
+    return 0 if n else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main() or 0)

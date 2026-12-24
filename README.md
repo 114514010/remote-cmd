@@ -1,4 +1,4 @@
-# remote-cmd v4.9
+# remote-cmd v5.0
 
 三端（Windows / Linux / Android）远程控制：命令行 + 远程桌面互控。
 **只用于你本人拥有的设备之间互控。** 给别人的机器装不在授权范围内。
@@ -181,7 +181,11 @@ Windows 下会自动挑 `pythonw.exe`，开机不会闪黑框。
 
 ## 抗量子（ML-KEM-768）
 
-会话密钥 = HKDF(X25519 共享值 + ML-KEM-768 共享值 + SHA256(口令))。
+会话密钥 = HKDF(X25519 共享值 + ML-KEM-768 共享值 + SPAKE2 会话密钥)。
+
+口令用 SPAKE2（`core/spake2.py`，基于 `core/edw.py` 的 Ed25519 点运算，
+RFC 8032 向量全过）零知识地混进去：链路上没有任何口令的哈希，
+抓到握手包也做不了离线字典攻击；口令错时被控端日志明确写「口令不对」。
 攻击者要破必须同时破掉椭圆曲线离散对数和格问题，一条倒了另一条还在。
 实现在 `core/mlkem.py`（纯 Python，零依赖，FIPS 203），正确性由
 `tools/check_mlkem.py` 与 kyber_py 做 100 轮双向互操作验证。
@@ -194,7 +198,7 @@ Windows 下会自动挑 `pythonw.exe`，开机不会闪黑框。
 `ProtectSystem=strict` + `ProtectHome=read-only` 只放行 `~/.config/remote-cmd`，
 `CapabilityBoundingSet=` 清空。root 下会拒绝安装。细节见 `docs/SECURITY.txt` 第九节。
 
-## 协议版本（v4.9 起不兼容旧版）
+## 协议版本（v5.0 起不兼容旧版）
 
 密钥协商升级为「随机盐(32) + 口令 SHA256 混合 + 双向密钥分离」，握手包从 68 字节变 100 字节。
 **三端必须同版本**，混版本连不上——服务端日志会写「握手包长 x，只认 100」。
