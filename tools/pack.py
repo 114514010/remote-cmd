@@ -25,7 +25,8 @@ PKGS = {
 }
 
 # 控制端 GUI 三端通用，但 Android/Termux 没有 Tk，不带
-SKIP = {"android": {"gui_pro.py"}}
+SKIP = {"android": {"gui_pro.py", "svcmode.py"},
+        "windows": {"svcmode.py"}}
 
 EXTRA = {
     "linux": {"readme": "LINUX.txt"},

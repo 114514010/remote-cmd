@@ -69,6 +69,11 @@ T_PAIR_CODE_IN = 0x25   # C->S 6 位 ascii
 T_EXEC = 0x30           # C->S 命令行 utf-8
 T_STDOUT = 0x31         # S->C >i 退出码 + >I out 长度 + out + err
 T_EXEC_DENY = 0x32      # S->C 拒绝原因 utf-8
+
+# 换钥（配对通过后一次，之后按 rekey_every 定期一次）。
+# 让会话密钥绑定双方长期设备密钥，并刷新前向保密。
+T_REKEY = 0x33          # S->C 服务端新临时公钥(32)
+T_REKEY_ACK = 0x34      # C->S 客户端新临时公钥(32)
 EXEC_ASK_TIMEOUT = 15.0 # 打断档：没人应答就拒
 EXEC_MAX_OUT = 256 << 10
 
@@ -118,13 +123,25 @@ def _derive(shared, psk, salt, ceph, spub):
 
     salt  = 客户端随包发来的 32 字节随机数 + 双方临时公钥（64 字节），每连接唯一
     ikm   = ECDH 共享值 + SHA256(口令)，口令以定长形式参与，不泄露口令长度
-    info  = rc4-desktop/v2，和老版本域分离，老版本就算包格式撞上也算不出同一把密钥
+    info  = rc4-desktop/v3，和老版本域分离，老版本就算包格式撞上也算不出同一把密钥
 
     两把密钥分别给 C->S 和 S->C，反射回来的密文用错的密钥解，tag 直接不过。
     """
     psk_key = hashlib.sha256(psk.encode("utf-8")).digest()
-    prk = seal.hkdf(shared + psk_key, salt + ceph + spub, KDF_INFO + b"/v2", 64)
-    return prk[:32], prk[32:]
+    prk = seal.hkdf(shared + psk_key, salt + ceph + spub, KDF_INFO + b"/v3", 64)
+    return Cipher(prk[:32]), Cipher(prk[32:])
+
+
+def _rekey_derive(kc_key, ks_key, sd, dh):
+    """换钥：静态 DH + 新一对临时密钥的 DH，一起混进新密钥。
+
+    sd = X25519(本机长期私钥, 对方长期公钥)，配对通过后双方都能算，值相同。
+    静态 DH 把会话密钥绑到设备身份上：口令泄漏但对方拿不到那台设备的长期私钥，
+    照样算不出会话密钥。临时 DH 让换钥后的前向保密也刷新一遍。
+    """
+    prk = seal.hkdf(kc_key + ks_key + sd + dh, b"rc4-rekey",
+                    b"rc4-rekey/v1", 64)
+    return Cipher(prk[:32]), Cipher(prk[32:])
 
 
 def server_handshake(conn, psk, timeout=6.0):
@@ -183,15 +200,59 @@ def client_handshake(conn, psk, timeout=6.0):
     return kc, ks, leftover
 
 
-def _seal(key, aad, plain):
-    nonce = os.urandom(12)
-    return nonce + seal.aead_seal(key, nonce, aad, plain)
+PAD_BUCKETS = (256, 1024, 8192, 65536)
 
 
-def _open(key, aad, blob):
-    if len(blob) < 13:
-        raise LinkError("消息太短")
-    return seal.aead_open(key, blob[:12], aad, blob[12:])
+class Cipher:
+    """一个方向的 AEAD：计数器 nonce + 明文填桶。
+
+    nonce 从 0 单调递增，接收端逐帧要求「必须等于期望值」，
+    重放和乱序直接抛错（TCP 保序，正常不会乱）。
+    随机 nonce 有 2^48 帧的生日碰撞上限，计数器没有这个上限，
+    顺带把重放挡在外面。
+
+    明文 = u32 真实长度 + 内容 + 随机填充，填到最近的桶（256/1K/8K/64K）。
+    这样线上长度只暴露「大概多大」，控制帧和图帧不好从长度上分辨。
+    """
+    __slots__ = ("key", "tx", "rx", "pad")
+
+    def __init__(self, key, pad=True):
+        self.key = key
+        self.tx = 0
+        self.rx = 0
+        self.pad = pad
+
+    @staticmethod
+    def _nonce(n):
+        return b"\x00\x00\x00\x00" + struct.pack(">Q", n)
+
+    def seal(self, aad, plain, pad=None):
+        body = struct.pack(">I", len(plain)) + plain
+        if self.pad if pad is None else pad:
+            for b in PAD_BUCKETS:
+                if len(body) <= b:
+                    body += os.urandom(b - len(body))
+                    break
+            else:
+                body += os.urandom(65536 - len(body) % 65536)
+        n = self._nonce(self.tx)
+        self.tx += 1
+        return n + seal.aead_seal(self.key, n, aad, body)
+
+    def open(self, aad, blob):
+        if len(blob) < 13:
+            raise LinkError("消息太短")
+        n = blob[:12]
+        if not hmac.compare_digest(n, self._nonce(self.rx)):
+            raise LinkError("消息序号不符：重放、乱序，或两端密钥不同步")
+        body = seal.aead_open(self.key, n, aad, blob[12:])
+        self.rx += 1
+        if len(body) < 4:
+            raise LinkError("明文体太短")
+        ln = struct.unpack(">I", body[:4])[0]
+        if 4 + ln > len(body):
+            raise LinkError("明文体长度越界")
+        return body[4:4 + ln]
 
 
 # ------------------------------------------------------------- 服务端
@@ -200,7 +261,7 @@ class DeskServer:
                  quality="light", tile=64, display=None, verbose=True,
                  use_damage=True, use_shm=True, screen=None, inp=None,
                  on_pair=None, pair_ttl=60.0,
-                 exec_policy="off", console=None):
+                 exec_policy="off", console=None, rekey_every=600.0):
         if not psk:
             raise LinkError("没有口令就不给开桌面（拒绝启动）")
         self.psk = psk
@@ -224,6 +285,7 @@ class DeskServer:
                       "exec": 0, "exec_deny": 0}
         self.exec_policy = exec_policy   # off / allow / ask / deny
         self.console = console           # 常驻控制台，可为 None
+        self.rekey_every = float(rekey_every)   # 定期换钥间隔（秒），0 = 只换一次
         self.pause_level = 0             # 0 正常 / 1 断会话 / 2 全面冻结 / 3 只冻结输入画面
         self._stop_ev = None
 
@@ -277,7 +339,7 @@ class DeskServer:
             eb = err.encode("utf-8", "replace")[:EXEC_MAX_OUT]
             body = bytes([t]) + struct.pack(">iI", int(rc), len(ob)) + ob + eb
         try:
-            send_msg(conn, _seal(ks, AAD_S2C, body))
+            send_msg(conn, ks.seal(AAD_S2C, body))
         except OSError:
             pass
 
@@ -396,7 +458,7 @@ class DeskServer:
                     return None
                 for blob in fr.feed(d):
                     try:
-                        plain = _open(kc, AAD_C2S, blob)
+                        plain = kc.open(AAD_C2S, blob)
                     except ValueError:
                         continue
                     if plain and plain[0] == want:
@@ -413,24 +475,25 @@ class DeskServer:
         import pairing
         sk, _ = pairing.identity()
         nonce = os.urandom(16)
-        send_msg(conn, _seal(ks, AAD_S2C,
+        send_msg(conn, ks.seal(AAD_S2C,
                              bytes([T_PAIR_HELLO]) + pairing.pub_of(sk) + nonce))
         m = self._recv1(conn, kc, T_PAIR_PROOF)
         if m is None:
             raise LinkError("对端没有回应配对请求")
         cpub, prf = m[1:33], m[33:65]
         if len(prf) != 32 or not pairing.verify(cpub, sk, nonce, prf):
-            send_msg(conn, _seal(ks, AAD_S2C,
+            send_msg(conn, ks.seal(AAD_S2C,
                                  bytes([T_PAIR_DENY]) + "配对证明不通过".encode()))
             audit.record("pair.deny", peer=cpub.hex(), detail="配对证明不通过")
             raise LinkError("配对证明不通过：对端不持有该设备长期私钥")
+        sd = seal.x25519(sk, cpub)      # 长期静态 DH，换钥时混进密钥
         h = cpub.hex()
         if pairing.is_paired(h):
             pairing.touch(h)
             audit.record("pair.recheck", peer=h, remote="")
-            send_msg(conn, _seal(ks, AAD_S2C, bytes([T_PAIR_OK])))
+            send_msg(conn, ks.seal(AAD_S2C, bytes([T_PAIR_OK])))
             self._log("配对复核通过：已授权设备 %s…" % h[:16])
-            return
+            return sd
         code = pairing.code_for(h, sk)
         self._log("新设备请求配对 %s…   配对码 %s   （%d 秒内在控制端输入；"
                   "不输入即拒绝）" % (h[:16], code, int(self.pair_ttl)))
@@ -440,7 +503,7 @@ class DeskServer:
                 self._on_pair(h, code)
             except Exception:
                 pass
-        send_msg(conn, _seal(ks, AAD_S2C, bytes([T_PAIR_CODE])))
+        send_msg(conn, ks.seal(AAD_S2C, bytes([T_PAIR_CODE])))
         for i in range(3):
             m = self._recv1(conn, kc, T_PAIR_CODE_IN, timeout=self.pair_ttl)
             if m is None:
@@ -448,34 +511,71 @@ class DeskServer:
             if pairing.check_code(h, m[1:].decode("ascii", "replace")):
                 pairing.add(h, "")
                 audit.record("pair.ok", peer=h, detail="本机确认通过")
-                send_msg(conn, _seal(ks, AAD_S2C, bytes([T_PAIR_OK])))
+                send_msg(conn, ks.seal(AAD_S2C, bytes([T_PAIR_OK])))
                 self._log("配对成功，已写入 peers：%s…" % h[:16])
-                return
+                return sd
             self._log("配对码不对，还剩 %d 次" % (3 - i - 1))
-            send_msg(conn, _seal(ks, AAD_S2C, bytes([T_PAIR_CODE])))
+            send_msg(conn, ks.seal(AAD_S2C, bytes([T_PAIR_CODE])))
         audit.record("pair.deny", peer=h, detail="配对码错误或超时")
-        send_msg(conn, _seal(ks, AAD_S2C,
+        send_msg(conn, ks.seal(AAD_S2C,
                              bytes([T_PAIR_DENY]) + "配对码错误或超时".encode()))
         raise LinkError("配对被拒：本机没有完成确认，控制权不成立")
+
+    def _rekey_srv(self, conn, kc, ks, sd):
+        """服务端发起换钥：发新临时公钥 → 收对方的 → 双方各算一次新密钥。
+
+        切换点在收到 ACK 之后：ACK 本身还用旧密钥，不会被新旧不一致卡住。
+        等 ACK 期间收到的事件照常执行，不丢输入。
+        """
+        sk, spub = seal.gen_keypair()
+        send_msg(conn, ks.seal(AAD_S2C, bytes([T_REKEY]) + spub))
+        fr = FrameReader()
+        deadline = time.time() + 10.0
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                raise LinkError("换钥没有回应")
+            r, _, _ = select.select([conn], [], [], left)
+            if not r:
+                continue
+            d = conn.recv(65536)
+            if not d:
+                raise LinkError("换钥时对端断开")
+            for blob in fr.feed(d):
+                try:
+                    plain = kc.open(AAD_C2S, blob)
+                except ValueError:
+                    continue
+                if plain and plain[0] == T_REKEY_ACK and len(plain) >= 33:
+                    dh = seal.x25519(sk, plain[1:33])
+                    return _rekey_derive(kc.key, ks.key, sd, dh)
+                self._apply(plain)
 
     def _session(self, conn, addr, stop):
         kc, ks = server_handshake(conn, self.psk)
         self._log("握手完成，会话密钥已协商（SRC 盐 + 口令混合 + 双向密钥）")
-        self._pair(conn, kc, ks)
+        sd = self._pair(conn, kc, ks)
+        kc, ks = self._rekey_srv(conn, kc, ks, sd)
+        self._log("换钥完成：会话密钥已绑定双方设备长期密钥")
         meta = json.dumps({"w": self.screen.width, "h": self.screen.height,
                            "tile": self.tile, "fps": self.fps,
                            "quality": self.quality, "proto": "rc4-desktop",
                            "name": socket.gethostname()}).encode()
-        send_msg(conn, _seal(ks, AAD_S2C, b"\x01" + meta))
+        send_msg(conn, ks.seal(AAD_S2C, b"\x01" + meta))
         if self.pause_level in (1, 2):
             raise LinkError("本机已暂停（%d 级），先 resume 再连" % self.pause_level)
         fr = FrameReader()
         self.screen.prev = None
         next_frame = time.time()
         interval = 1.0 / self.fps
+        last_rekey = time.time()
         while True:
             if stop is not None and stop.is_set():
                 return
+            if self.rekey_every > 0 and time.time() - last_rekey >= self.rekey_every:
+                kc, ks = self._rekey_srv(conn, kc, ks, sd)
+                last_rekey = time.time()
+                self._log("定期换钥完成（每 %.0f 秒一次）" % self.rekey_every)
             now = time.time()
             wait = max(0.0, min(interval, next_frame - now))
             r, _, _ = select.select([conn], [], [], wait)
@@ -489,7 +589,7 @@ class DeskServer:
                     return
                 for blob in fr.feed(d):
                     try:
-                        plain = _open(kc, AAD_C2S, blob)
+                        plain = kc.open(AAD_C2S, blob)
                     except ValueError as e:
                         self._log("事件解密失败，丢弃：%s" % e)
                         continue
@@ -504,7 +604,7 @@ class DeskServer:
                 try:
                     pkt = (self.screen.frame_damage(self.quality) if self.use_damage
                            else self.screen.frame(self.quality))
-                    send_msg(conn, _seal(ks, AAD_S2C, b"\x02" + pkt))
+                    send_msg(conn, ks.seal(AAD_S2C, b"\x02" + pkt))
                     self.stats["frames"] += 1
                     self.stats["bytes"] += len(pkt)
                 except OSError:
@@ -546,6 +646,7 @@ class DeskClient:
         self.port = port
         self.timeout = timeout
         self.sock = None
+        self._sd = None           # 与对端长期密钥的静态 DH（换钥时混入）
         self.kc = None            # 发（C->S）方向的密钥
         self.ks = None            # 收（S->C）方向的密钥
         self.pair_code = pair_code
@@ -560,9 +661,11 @@ class DeskClient:
         s.settimeout(self.timeout)
         self.sock = s
         self.kc, self.ks, leftover = client_handshake(s, self.psk)
-        leftover = self._pair_step(s, leftover)
+        leftover, sd = self._pair_step(s, leftover)
+        self.kc, self.ks = self._rekey_cli(s, sd, leftover)
+        leftover = []
         for blob in leftover:
-            plain = _open(self.ks, AAD_S2C, blob)
+            plain = self.ks.open(AAD_S2C, blob)
             if plain[0] == 0x01:
                 self.meta = json.loads(plain[1:].decode())
         while not self.meta:
@@ -573,7 +676,7 @@ class DeskClient:
             if not d:
                 raise LinkError("对端在发元信息前断开")
             for blob in self.fr.feed(d):
-                plain = _open(self.ks, AAD_S2C, blob)
+                plain = self.ks.open(AAD_S2C, blob)
                 if plain[0] == 0x01:
                     self.meta = json.loads(plain[1:].decode())
         s.settimeout(None)
@@ -591,17 +694,19 @@ class DeskClient:
         import pairing
         fr = FrameReader()
         blobs = list(leftover)
+        srv_pub = None
         csk, cpub = self.pair_ident or pairing.identity()
         while True:
             while blobs:
                 blob = blobs.pop(0)
                 try:
-                    plain = _open(self.ks, AAD_S2C, blob)
+                    plain = self.ks.open(AAD_S2C, blob)
                 except ValueError:
                     continue
                 t = plain[0]
                 if t == T_PAIR_HELLO:
                     spub, nonce = plain[1:33], plain[33:49]
+                    srv_pub = spub
                     self._send(bytes([T_PAIR_PROOF]) + cpub
                                + pairing.proof(csk, spub, nonce))
                     continue
@@ -610,7 +715,9 @@ class DeskClient:
                     self._send(bytes([T_PAIR_CODE_IN]) + code.encode())
                     continue
                 if t == T_PAIR_OK:
-                    return blobs
+                    if srv_pub is None:
+                        raise LinkError("配对通过了但没收到对端长期公钥")
+                    return blobs, seal.x25519(csk, srv_pub)
                 if t == T_PAIR_DENY:
                     raise LinkError("被控端拒绝配对：%s"
                                     % plain[1:].decode("utf-8", "replace"))
@@ -621,8 +728,42 @@ class DeskClient:
                 raise LinkError("配对阶段对端断开")
             blobs.extend(fr.feed(d))
 
+    def _on_rekey(self, plain):
+        """收到换钥请求：回 ACK，然后切新密钥。
+
+        ACK 用旧密钥发，发完才切；对端也是收到 ACK 才切，两边切换点一致。
+        """
+        sk, cpub = seal.gen_keypair()
+        self._send(bytes([T_REKEY_ACK]) + cpub)
+        self.kc, self.ks = _rekey_derive(self.kc.key, self.ks.key, self._sd,
+                                         seal.x25519(sk, plain[1:33]))
+
+    def _rekey_cli(self, s, sd, pending=()):
+        """连上后等第一次换钥（服务端发起），完成前不进入正常收帧。
+
+        pending 是配对阶段剩下还没处理的帧——服务端常常把 T_PAIR_OK 和
+        T_REKEY 挤在同一个 TCP 段里，不把剩的接过来就会一直等不到。
+        """
+        self._sd = sd
+        fr = FrameReader()
+        buf = list(pending)
+        while True:
+            while buf:
+                blob = buf.pop(0)
+                try:
+                    plain = self.ks.open(AAD_S2C, blob)
+                except ValueError:
+                    continue
+                if plain[0] == T_REKEY and len(plain) >= 33:
+                    self._on_rekey(plain)
+                    return self.kc, self.ks
+            d = s.recv(65536)
+            if not d:
+                raise LinkError("等换钥时对端断开")
+            buf.extend(fr.feed(d))
+
     def _send(self, plain):
-        send_msg(self.sock, _seal(self.kc, AAD_C2S, plain))
+        send_msg(self.sock, self.kc.seal(AAD_C2S, plain))
 
     def move(self, x, y):
         self._send(b"\x10" + struct.pack(">HH", int(x), int(y)))
@@ -657,7 +798,10 @@ class DeskClient:
         wire = 0
         for blob in self.fr.feed(d):
             wire += len(blob)
-            plain = _open(self.ks, AAD_S2C, blob)
+            plain = self.ks.open(AAD_S2C, blob)
+            if plain[0] == T_REKEY and len(plain) >= 33:
+                self._on_rekey(plain)
+                continue
             if plain[0] == 0x02:
                 w, h, rgb = framed.decode_frame(plain[1:], self.prev)
                 self.prev = rgb
@@ -682,10 +826,13 @@ class DeskClient:
             if not d:
                 raise LinkError("对端在回命令结果之前断开了")
             for blob in self.fr.feed(d):
-                plain = _open(self.ks, AAD_S2C, blob)
+                plain = self.ks.open(AAD_S2C, blob)
                 if not plain:
                     continue
                 t = plain[0]
+                if t == T_REKEY and len(plain) >= 33:
+                    self._on_rekey(plain)
+                    continue
                 if t == T_STDOUT:
                     rc = struct.unpack(">i", plain[1:5])[0]
                     n = struct.unpack(">I", plain[5:9])[0]

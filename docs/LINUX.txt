@@ -3,9 +3,28 @@ remote-cmd linux 包
 
 这个包里只有 Linux 后端 + 三端共用内核：
 
+装成系统服务（推荐，不用 root）
+--------------------------------
+    mkdir -p ~/.config/remote-cmd
+    head -c 32 /dev/urandom | base64 | tr -d '\n' > ~/.config/remote-cmd/token
+    chmod 600 ~/.config/remote-cmd/token
+    python3 svcmode.py install --port 7950 --script ~/remote-cmd/rdlink.py
+    systemctl --user status remote-cmd
+
+它做三件事：写 ~/.config/systemd/user/remote-cmd.service（0600）、enable --now、
+loginctl enable-linger（不登录也开机自启）。unit 里 NoNewPrivileges=yes 封死 sudo，
+ProtectSystem/ProtectHome 把文件系统押成只读，只放行 ~/.config/remote-cmd。
+root 下会拒绝安装，这是故意的。
+
+先看要写什么、只做语法校验：
+    python3 svcmode.py show
+    python3 svcmode.py verify
+卸载：
+    python3 svcmode.py remove
+
 用途与免责（三端一致）
 ----------------------
-  * v4.7 起密钥协商换了（随机盐 + 口令混合 + 双向密钥），三端必须同版本，混版本连不上。
+  * v4.8 起密钥协商换了（随机盐 + 口令混合 + 双向密钥），三端必须同版本，混版本连不上。
   * 只用于你本人拥有的设备之间互控。给别人装、给不属于你的机器装，都不在授权范围内。
   * 被控端常驻时必须在桌面可见位置显示状态（Linux/Windows 右下角提示条）。
     没有静默模式，也不要改成静默——看不见的远程控制等于后门。
