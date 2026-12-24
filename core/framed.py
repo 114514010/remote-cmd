@@ -16,6 +16,13 @@ import zlib
 HDR = struct.Struct(">BHHH I")  # ver, w, h, tile, nblocks
 BLK = struct.Struct(">HHHH I")  # x, y, w, h, comp_len
 
+# 解析不可信输入的天花板。以前这里什么都不查：一个 44 字节的头声明
+# 8000×8000 就直接 bytearray(192 MB)，zlib 还能再放大上千倍，越界的块头
+# 抛 struct.error 把整条连接带崩。
+MAX_W = 8192
+MAX_H = 8192
+MAX_PIXELS = 16 * 1024 * 1024          # 16 MP，比 4K 还宽裕
+
 
 def encode_frame(w, h, tile, rgb, prev, quality="light"):
     level = 6 if quality == "light" else 1
@@ -63,14 +70,37 @@ def decode_frame(pkt, prev=None):
     ver, w, h, tile, n = HDR.unpack_from(pkt, 0)
     if ver != 1:
         raise ValueError("未知帧版本 %d" % ver)
+    if not (1 <= w <= MAX_W and 1 <= h <= MAX_H) or w * h > MAX_PIXELS:
+        raise ValueError("帧尺寸不合理：%d×%d" % (w, h))
+    if not (1 <= tile <= MAX_W):
+        raise ValueError("tile 不合理：%d" % tile)
+    ncol = (w + tile - 1) // tile
+    nrow = (h + tile - 1) // tile
+    if not (0 <= n <= ncol * nrow):
+        raise ValueError("块数不合理：%d（上限 %d）" % (n, ncol * nrow))
+
     rgb = bytearray(prev) if prev is not None and len(prev) == w * h * 3 else bytearray(w * h * 3)
     off = HDR.size
     for _ in range(n):
+        if off + BLK.size > len(pkt):
+            raise ValueError("块头越过包尾")
         tx, ty, bw, bh, cl = BLK.unpack_from(pkt, off)
         off += BLK.size
+        if bw < 1 or bh < 1 or tx + bw > w or ty + bh > h:
+            raise ValueError("块范围越界：%d,%d %d×%d" % (tx, ty, bw, bh))
+        if cl < 1 or off + cl > len(pkt):
+            raise ValueError("块数据越过包尾")
         z = pkt[off:off + cl]
         off += cl
-        chunk = zlib.decompress(z)
+        want = bw * bh * 3
+        d = zlib.decompressobj()
+        try:
+            chunk = d.decompress(z, want + 1)
+        except zlib.error as e:
+            raise ValueError("块解压失败：%s" % e)
+        if len(chunk) != want or d.unconsumed_tail:
+            raise ValueError("块解压后长度不符：%d ≠ %d（压缩炸弹）"
+                             % (len(chunk), want))
         for row in range(bh):
             src = row * bw * 3
             dst = ((ty + row) * w + tx) * 3

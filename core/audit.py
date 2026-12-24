@@ -52,8 +52,15 @@ def export_csv(path):
     return len(rows)
 
 
+_FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
+
+
 def _cell(v):
+    """CSV 单元格。detail 里有远端可控内容，以 = + - @ 开头会被 Excel 当公式执行，
+    前面加个单引号把它钉成纯文本。"""
     if v is None:
         return ""
     s = str(v)
+    if s[:1] in _FORMULA_LEAD:
+        s = "'" + s
     return '"' + s.replace('"', '""') + '"' if ("," in s or '"' in s) else s

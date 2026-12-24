@@ -114,13 +114,79 @@ def verify(peer_pub, my_sk, nonce, got):
     return hmac.compare_digest(want, got)
 
 
-def code_for(peer_pub, my_sk=None):
-    """6 位配对码：被控端显示，控制端输入。确定性，双方得到同一个数。"""
+def code_for(peer_pub, my_sk=None, nonce=b""):
+    """6 位配对码：被控端显示，控制端输入。
+
+    nonce 必须每次配对请求新生成。以前这里只吃 (私钥, 对端公钥)，两者都是常量，
+    所以同一对设备永远得到同一个码——旧码永久有效，被撤销的设备拿旧码就能
+    重新配对，撤销等于没做。现在把一次性 nonce 混进去，码跟着换。
+    """
     sk = my_sk or identity()[0]
     if isinstance(peer_pub, str):
         peer_pub = bytes.fromhex(peer_pub)
-    d = hmac.new(sk, b"code" + peer_pub, hashlib.sha256).digest()
+    d = hmac.new(sk, b"code/v2" + bytes(nonce) + peer_pub,
+                 hashlib.sha256).digest()
     return "%06d" % (int.from_bytes(d[:8], "big") % CODE_MOD)
+
+
+# ------------------------------------------------- 配对失败节流
+# 6 位码只有 10^6 种，本地一次猜 8 毫秒，不限速两个多小时就能刷完。
+# 计数放在进程外：断连重连、重启服务都清不掉。
+_FAIL_MAX = 5
+_LOCK_SEC = 300
+_fail_cache = {"n": 0, "last": 0.0, "loaded": False}
+
+
+def _fail_path():
+    return _p("pairfail.json")
+
+
+def _load_fail():
+    if _fail_cache["loaded"]:
+        return
+    _fail_cache["loaded"] = True
+    try:
+        with open(_fail_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        _fail_cache["n"] = int(d.get("n", 0))
+        _fail_cache["last"] = float(d.get("last", 0.0))
+    except (ValueError, OSError):
+        pass
+
+
+def _save_fail():
+    try:
+        _write0600(_fail_path(),
+                   json.dumps({"n": _fail_cache["n"], "last": _fail_cache["last"]}))
+    except OSError:
+        pass
+
+
+def fail_locked():
+    """还在锁定期就返回剩余秒数，0 表示可以试。"""
+    _load_fail()
+    if _fail_cache["n"] < _FAIL_MAX:
+        return 0.0
+    left = _LOCK_SEC - (time.time() - _fail_cache["last"])
+    if left <= 0:
+        _fail_cache["n"], _fail_cache["last"] = 0, 0.0
+        _save_fail()
+        return 0.0
+    return left
+
+
+def note_fail():
+    _load_fail()
+    _fail_cache["n"] += 1
+    _fail_cache["last"] = time.time()
+    _save_fail()
+
+
+def note_ok():
+    _load_fail()
+    if _fail_cache["n"]:
+        _fail_cache["n"], _fail_cache["last"] = 0, 0.0
+        _save_fail()
 
 
 # ----------------------------------------------------------------- 对端库
@@ -202,8 +268,9 @@ def listing():
     return peers()["peers"]
 
 
-def check_code(peer_pub, got):
-    return hmac.compare_digest(code_for(peer_pub), (got or "").strip())
+def check_code(peer_pub, got, nonce=b""):
+    return hmac.compare_digest(code_for(peer_pub, None, nonce),
+                               (got or "").strip())
 
 
 # ----------------------------------------------------------------- CLI

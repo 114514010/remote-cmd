@@ -42,6 +42,7 @@ except Exception:      # 非 X11 平台
     x11input = None
 import framed
 import mlkem
+import spake2
 try:                    # 只有 Linux 端才有 X11 后端
     import x11screen
 except Exception:
@@ -119,12 +120,12 @@ def _hmac(psk, body):
     return hmac.new(psk.encode("utf-8"), body, hashlib.sha256).digest()
 
 
-def _derive(shared, psk, salt, ceph, spub, pq):
+def _derive(shared, pake, salt, ceph, spub, pq):
     """会话密钥派生：X25519 共享值 + ML-KEM 共享值 + 口令 → 双向各一把。
 
     shared = X25519(临时私钥, 对方临时公钥)
     pq     = ML-KEM-768 的共享密钥（抗量子那一半）
-    psk_key= SHA256(口令)，定长参与，不泄露口令长度
+    pake   = SPAKE2 算出的口令绑定密钥（口令不对时两人算出的不同）
     salt   = 客户端随机数(32) + 双方临时公钥(64)，每连接唯一
     info   = rc4-desktop/v4，域分离
 
@@ -132,9 +133,8 @@ def _derive(shared, psk, salt, ceph, spub, pq):
     X25519 和 ML-KEM 的共享值都进了 ikm，所以攻击者必须同时破掉两条假设
     才能算出会话密钥——一条倒了，另一条还在。
     """
-    psk_key = hashlib.sha256(psk.encode("utf-8")).digest()
-    prk = seal.hkdf(shared + pq + psk_key, salt + ceph + spub,
-                    KDF_INFO + b"/v4", 64)
+    prk = seal.hkdf(shared + pq + pake, salt + ceph + spub,
+                    KDF_INFO + b"/v5", 64)
     return Cipher(prk[:32]), Cipher(prk[32:])
 
 
@@ -173,19 +173,43 @@ def server_handshake(conn, psk, timeout=6.0):
                         "三端必须同时升到同一版本" % (len(first), want))
     ceph, salt = first[4:36], first[36:68]
     ek = first[68:68 + mlkem.EK_SIZE]
-    if not hmac.compare_digest(first[-32:], _hmac(psk, first[:-32])):
-        raise LinkError("握手 MAC 不符：口令不对（或对方没有口令）")
+    try:
+        st, ybytes = spake2.respond(psk, first[68 + mlkem.EK_SIZE:])
+        pake = spake2.finish(st)
+    except ValueError as e:
+        raise LinkError("对端的 SPAKE2 份额不合法：%s" % e)
     sk, spub = seal.gen_keypair()
     try:
         pq, ct = mlkem.encaps(ek)
     except ValueError as e:
         raise LinkError("对端的 ML-KEM 公钥不合法：%s" % e)
-    body = MAGIC_S + spub + ct
-    send_msg(conn, body + _hmac(psk, body + ceph + salt))
+    body = MAGIC_S + spub + ct + ybytes
+    send_msg(conn, body + spake2.confirm(pake, body + ceph + salt, b" S"))
     shared = seal.x25519(sk, ceph)
-    kc, ks = _derive(shared, psk, salt, ceph, spub, pq)
+    kc, ks = _derive(shared, pake, salt, ceph, spub, pq)
+    # 等控制端回确认。口令不对时这里必然不匹配——这就是「口令错」的唯一信号，
+    # 而攻击者从 Y 里看不出任何关于口令的信息。
+    fr = FrameReader()
+    mac_c = None
+    rest = []
+    deadline = time.time() + timeout
+    while mac_c is None:
+        left = deadline - time.time()
+        if left <= 0:
+            raise LinkError("等口令确认超时")
+        conn.settimeout(left)
+        d = conn.recv(65536)
+        if not d:
+            raise LinkError("对端在确认口令前断开")
+        msgs = fr.feed(d)
+        if msgs:
+            mac_c = msgs[0]
+            rest = msgs[1:]
+    if not hmac.compare_digest(mac_c,
+                               spake2.confirm(pake, body + ceph + salt, b" C")):
+        raise LinkError("口令不对：对端的 SPAKE2 确认不匹配")
     conn.settimeout(None)
-    return kc, ks
+    return kc, ks, rest
 
 
 def client_handshake(conn, psk, timeout=6.0):
@@ -193,8 +217,9 @@ def client_handshake(conn, psk, timeout=6.0):
     sk, cpub = seal.gen_keypair()
     salt = os.urandom(32)                       # 每次连接一个新随机盐
     ek, dk = mlkem.keygen()                     # 抗量子那一半
-    body = MAGIC_C + cpub + salt + ek
-    send_msg(conn, body + _hmac(psk, body))
+    st, xbytes = spake2.start(psk)              # 口令那一半
+    body = MAGIC_C + cpub + salt + ek + xbytes
+    send_msg(conn, body)
     fr = FrameReader()
     msgs = []
     while not msgs:
@@ -204,17 +229,24 @@ def client_handshake(conn, psk, timeout=6.0):
         msgs = fr.feed(d)
     msg = msgs[0]
     leftover = msgs[1:]
-    want = 4 + 32 + mlkem.CT_SIZE + 32
+    want = 4 + 32 + mlkem.CT_SIZE + 32 + 32
     if len(msg) != want or msg[:4] != MAGIC_S:
         raise LinkError("握手应答格式不对（长 %d，只认 %d）：对端可能是旧版"
                         % (len(msg), want))
     spub = msg[4:36]
     ct = msg[36:36 + mlkem.CT_SIZE]
-    if not hmac.compare_digest(msg[-32:], _hmac(psk, msg[:-32] + cpub + salt)):
-        raise LinkError("握手应答 MAC 不符：口令不对")
+    ybytes = msg[36 + mlkem.CT_SIZE:68 + mlkem.CT_SIZE]
+    try:
+        pake = spake2.finish(st, ybytes)
+    except ValueError as e:
+        raise LinkError("被控端的 SPAKE2 份额不合法：%s" % e)
+    if not hmac.compare_digest(msg[-32:],
+                               spake2.confirm(pake, msg[:-32] + cpub + salt, b" S")):
+        raise LinkError("口令不对：被控端的 SPAKE2 确认不匹配")
+    send_msg(conn, spake2.confirm(pake, msg[:-32] + cpub + salt, b" C"))
     pq = mlkem.decaps(dk, ct)
     shared = seal.x25519(sk, spub)
-    kc, ks = _derive(shared, psk, salt, cpub, spub, pq)
+    kc, ks = _derive(shared, pake, salt, cpub, spub, pq)
     conn.settimeout(None)
     # 服务端常常把应答和元信息帧一起发过来，剩下的必须交回调用方，不能丢
     return kc, ks, leftover
@@ -467,26 +499,32 @@ class DeskServer:
             self._log("退出，统计 %s" % self.stats)
 
     # ------------------------------------------------------------ 配对（M1）
-    def _recv1(self, conn, kc, want, timeout=70.0):
-        """在配对阶段收一条指定类型的消息。"""
+    def _recv1(self, conn, kc, want, timeout=70.0, pending=()):
+        """在配对阶段收一条指定类型的消息。
+
+        pending 是握手阶段多读进来的字节（口令确认和数据帧可能挤在一个 TCP 段）。
+        """
         fr = FrameReader()
+        buf = list(pending)
         conn.settimeout(timeout)
         try:
             while True:
-                d = conn.recv(65536)
-                if not d:
-                    return None
-                for blob in fr.feed(d):
+                while buf:
+                    blob = buf.pop(0)
                     try:
                         plain = kc.open(AAD_C2S, blob)
                     except ValueError:
                         continue
                     if plain and plain[0] == want:
                         return plain
+                d = conn.recv(65536)
+                if not d:
+                    return None
+                buf.extend(fr.feed(d))
         finally:
             conn.settimeout(None)
 
-    def _pair(self, conn, kc, ks):
+    def _pair(self, conn, kc, ks, pending=()):
         """握手之后、发元信息之前：证明设备身份，并确认这台机器同意被控。
 
         token 过了只说明能连上来。能不能操作这台机器，要本机点头。
@@ -497,7 +535,7 @@ class DeskServer:
         nonce = os.urandom(16)
         send_msg(conn, ks.seal(AAD_S2C,
                              bytes([T_PAIR_HELLO]) + pairing.pub_of(sk) + nonce))
-        m = self._recv1(conn, kc, T_PAIR_PROOF)
+        m = self._recv1(conn, kc, T_PAIR_PROOF, pending=pending)
         if m is None:
             raise LinkError("对端没有回应配对请求")
         cpub, prf = m[1:33], m[33:65]
@@ -575,9 +613,9 @@ class DeskServer:
                 self._apply(plain)
 
     def _session(self, conn, addr, stop):
-        kc, ks = server_handshake(conn, self.psk)
+        kc, ks, pending = server_handshake(conn, self.psk)
         self._log("握手完成，会话密钥已协商（SRC 盐 + 口令混合 + 双向密钥）")
-        sd = self._pair(conn, kc, ks)
+        sd = self._pair(conn, kc, ks, pending)
         kc, ks = self._rekey_srv(conn, kc, ks, sd)
         self._log("换钥完成：会话密钥已绑定双方设备长期密钥")
         meta = json.dumps({"w": self.screen.width, "h": self.screen.height,

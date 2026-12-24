@@ -216,6 +216,12 @@ def _k_pke_encrypt(ek_pke, m, r):
     th = [_decode(tb[384 * i:384 * (i + 1)], 12) for i in range(K)]
     if b"".join(_encode(x, 12) for x in th) != tb:
         raise ValueError("封装公钥不是规范编码")
+    # 光上位打包往返不够：_decode/_encode 是纯位操作，什么都原样还回来。
+    # 全 0xFF 的假公钥解出 4095，往返照样相等，但 4095 >= q 根本不是合法系数。
+    for x in th:
+        for c in x:
+            if c >= Q:
+                raise ValueError("封装公钥里有超范围系数 %d（应 < %d）" % (c, Q))
     at = _matrix(rho, transpose=True)
     n = 0
     y = [_sample_cbd(r, n + i, ETA1) for i in range(K)]

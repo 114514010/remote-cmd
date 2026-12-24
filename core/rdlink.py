@@ -552,7 +552,18 @@ class DeskServer:
             send_msg(conn, ks.seal(AAD_S2C, bytes([T_PAIR_OK])))
             self._log("配对复核通过：已授权设备 %s…" % h[:16])
             return sd
-        code = pairing.code_for(h, sk)
+        left = pairing.fail_locked()
+        if left > 0:
+            self._log("配对码已被连续猜错 %d 次，还剩 %d 秒才允许再试"
+                      % (pairing._FAIL_MAX, int(left)))
+            audit.record("pair.locked", peer=h,
+                         detail="猜错次数过多，冷却中")
+            send_msg(conn, ks.seal(AAD_S2C,
+                                 bytes([T_PAIR_DENY]) + "配对已临时锁定".encode()))
+            raise LinkError("配对已临时锁定：猜错次数过多，请 %d 秒后再试"
+                            % int(left))
+        pair_nonce = os.urandom(16)
+        code = pairing.code_for(h, sk, pair_nonce)
         self._log("新设备请求配对 %s…   配对码 %s   （%d 秒内在控制端输入；"
                   "不输入即拒绝）" % (h[:16], code, int(self.pair_ttl)))
         audit.record("pair.request", peer=h, detail="本机显示配对码")
@@ -566,13 +577,17 @@ class DeskServer:
             m = self._recv1(conn, kc, T_PAIR_CODE_IN, timeout=self.pair_ttl)
             if m is None:
                 break
-            if pairing.check_code(h, m[1:].decode("ascii", "replace")):
+            if pairing.check_code(h, m[1:].decode("ascii", "replace"),
+                                  pair_nonce):
                 pairing.add(h, "")
+                pairing.note_ok()
                 audit.record("pair.ok", peer=h, detail="本机确认通过")
                 send_msg(conn, ks.seal(AAD_S2C, bytes([T_PAIR_OK])))
                 self._log("配对成功，已写入 peers：%s…" % h[:16])
                 return sd
-            self._log("配对码不对，还剩 %d 次" % (3 - i - 1))
+            pairing.note_fail()
+            self._log("配对码不对，还剩 %d 次、全局累计猜错 %d 次"
+                      % (3 - i - 1, pairing._fail_cache["n"]))
             send_msg(conn, ks.seal(AAD_S2C, bytes([T_PAIR_CODE])))
         audit.record("pair.deny", peer=h, detail="配对码错误或超时")
         send_msg(conn, ks.seal(AAD_S2C,
@@ -795,7 +810,13 @@ class DeskClient:
         ACK 用旧密钥发，发完才切；对端也是收到 ACK 才切，两边切换点一致。
         """
         spub = plain[1:33]
-        pq, ct = mlkem.encaps(plain[33:33 + mlkem.EK_SIZE])
+        try:
+            pq, ct = mlkem.encaps(plain[33:33 + mlkem.EK_SIZE])
+        except ValueError as e:
+            # 对端发来的 ML-KEM 公钥不合法。换钥失败不该带走正在跑的会话，
+            # 继续用旧密钥，记一条日志。
+            self._log("换钥请求里的 ML-KEM 公钥不合法，本次换钥跳过：%s" % e)
+            return
         sk, cpub = seal.gen_keypair()
         self._send(bytes([T_REKEY_ACK]) + cpub + ct)
         self.kc, self.ks = _rekey_derive(self.kc.key, self.ks.key, self._sd,
