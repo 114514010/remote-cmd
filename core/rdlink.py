@@ -41,6 +41,7 @@ try:
 except Exception:      # 非 X11 平台
     x11input = None
 import framed
+import lease
 import mlkem
 import spake2
 try:                    # 只有 Linux 端才有 X11 后端
@@ -341,9 +342,32 @@ class DeskServer:
         self.pause_level = 0             # 0 正常 / 1 断会话 / 2 全面冻结 / 3 只冻结输入画面
         self._stop_ev = None
 
+        # 并发：一个会话一个线程。以前是串行的——一条不发数据的空连接
+        # 就能把后面所有正常连接堵在 accept 里，等到握手超时才放行。
+        self._lock = threading.RLock()       # 保护 stats / 共享后端
+        self._slots = threading.BoundedSemaphore(8)   # 最多 8 个并发会话
+        self._threads = []
+        self._sid_seq = 0
+        self._arb = lease.InputArbiter(lease_ms=800)   # 输入仲裁，多人连时防打架
+
     def _log(self, *a):
         if self.verbose:
             print("[desk-srv]", *a, flush=True)
+
+    def _new_screen(self):
+        """给一个会话开独立的抓屏实例。
+
+        frame_damage 的 prev 是会话态：两个会话共用一份 prev，A 收到增量后
+        prev 变成 A 的认知，B 再拿自己的差分去套就乱了。所以每会话一份。
+        注入后端（Windows / Android）没法复制，只能共用，那就靠 _lock 串行。
+        """
+        if self._screen_in is not None:
+            return self._screen_in, "injected"
+        if self.use_shm and x11shm is not None and x11screen is not None:
+            return x11shm.open_best(self.display, tile=self.tile, prefer_shm=True)
+        if x11screen is not None:
+            return x11screen.X11Screen(self.display, tile=self.tile), "XGetImage"
+        raise LinkError("没有抓屏后端：这一端请用 screen= 注入本平台后端")
 
     # ---------------------------------------------------------- 停止
     def request_stop(self):
@@ -469,6 +493,11 @@ class DeskServer:
                 import audit
                 import pairing
                 rmt = "%s:%d" % (addr[0], addr[1])
+                sdelay = pairing.soft_delay()
+                if sdelay > 0:
+                    self._log("全局口令错 %d 次/分钟，新连接先等 %.1f 秒"
+                              % (pairing.global_rate(), sdelay))
+                    time.sleep(sdelay)
                 aleft = pairing.auth_locked(addr[0])
                 if aleft > 0:
                     self._log("口令连续错 %d 次，%s 还要 %d 秒才能再连"
@@ -481,28 +510,29 @@ class DeskServer:
                     except OSError:
                         pass
                     continue
+                if not self._slots.acquire(blocking=False):
+                    self._log("已有 8 个会话，%s 被挡在门外" % rmt)
+                    audit.record("session.busy", remote=rmt,
+                                 detail="并发会话已满")
+                    with self._lock:
+                        self.stats["denied"] += 1
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
                 self._log("连入 %s:%d，开始握手" % addr)
                 t_start = time.time()
                 audit.record("session.start", remote=rmt)
-                try:
-                    self._session(conn, addr, stop)
-                    audit.record("session.end", remote=rmt,
-                                 duration=round(time.time() - t_start, 1))
-                except (LinkError, OSError, ValueError) as e:
-                    self.stats["denied"] += 1
-                    audit.record("session.deny", remote=rmt,
-                                 detail=str(e)[:120],
-                                 duration=round(time.time() - t_start, 1))
-                    self._log("会话结束：%s" % e)
-                finally:
-                    try:
-                        conn.shutdown(socket.SHUT_RDWR)
-                    except Exception:
-                        pass
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+                # 一个会话一个线程：以前串行处理，一条只连不发数据的连接
+                # 就能把后面所有人堵在 accept 里，等到握手超时才放行。
+                th = threading.Thread(target=self._serve_one,
+                                      args=(conn, addr, stop, rmt, t_start),
+                                      daemon=True)
+                th.start()
+                self._threads = [x for x in self._threads if x.is_alive()]
+                self._threads.append(th)
+                continue
         finally:
             ls.close()
             if self.screen:
@@ -510,6 +540,34 @@ class DeskServer:
             if self.inp:
                 self.inp.close()
             self._log("退出，统计 %s" % self.stats)
+
+    def _serve_one(self, conn, addr, stop, rmt, t_start):
+        """一个会话一个线程跑完整个生命周期，最后一定归还槽位。"""
+        import audit
+        try:
+            self._session(conn, addr, stop)
+            audit.record("session.end", remote=rmt,
+                         duration=round(time.time() - t_start, 1))
+        except (LinkError, OSError, ValueError) as e:
+            with self._lock:
+                self.stats["denied"] += 1
+            audit.record("session.deny", remote=rmt,
+                         detail=str(e)[:120],
+                         duration=round(time.time() - t_start, 1))
+            self._log("会话结束：%s" % e)
+        finally:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+            try:
+                self._slots.release()
+            except ValueError:
+                pass
 
     # ------------------------------------------------------------ 配对（M1）
     def _recv1(self, conn, kc, want, timeout=70.0, pending=()):
@@ -648,11 +706,32 @@ class DeskServer:
             pairing.auth_fail(addr[0])     # 口令错 / 半路断开，都算一次
             raise
         pairing.auth_ok(addr[0])
+
+        with self._lock:
+            self._sid_seq += 1
+            sid = "s%d" % self._sid_seq
+        self._arb.register(sid)
+        screen = self.screen
+        own_screen = False
+        if self._screen_in is None and x11screen is not None:
+            screen, self.backend = self._new_screen()   # 独立实例，prev 不串
+            own_screen = True
+        try:
+            return self._run_session(conn, addr, stop, kc, ks, pending, sid, screen)
+        finally:
+            self._arb.unregister(sid)
+            if own_screen:
+                try:
+                    screen.close()
+                except Exception:
+                    pass
+
+    def _run_session(self, conn, addr, stop, kc, ks, pending, sid, screen):
         self._log("握手完成，会话密钥已协商（SRC 盐 + 口令混合 + 双向密钥）")
         sd = self._pair(conn, kc, ks, pending)
         kc, ks = self._rekey_srv(conn, kc, ks, sd)
         self._log("换钥完成：会话密钥已绑定双方设备长期密钥")
-        meta = json.dumps({"w": self.screen.width, "h": self.screen.height,
+        meta = json.dumps({"w": screen.width, "h": screen.height,
                            "tile": self.tile, "fps": self.fps,
                            "quality": self.quality, "proto": "rc4-desktop",
                            "name": socket.gethostname()}).encode()
@@ -660,7 +739,8 @@ class DeskServer:
         if self.pause_level in (1, 2):
             raise LinkError("本机已暂停（%d 级），先 resume 再连" % self.pause_level)
         fr = FrameReader()
-        self.screen.prev = None
+        if self._screen_in is not None:      # 注入后端是共享的，prev 也只能共享
+            self.screen.prev = None
         next_frame = time.time()
         interval = 1.0 / self.fps
         last_rekey = time.time()
@@ -692,41 +772,54 @@ class DeskServer:
                         self._handle_exec(conn, kc, ks,
                                           plain[1:].decode("utf-8", "replace"))
                     else:
-                        self._apply(plain)
+                        self._apply(plain, sid)
             if self.pause_level == 1:
                 raise LinkError("本机暂停：断开当前会话")
             if time.time() >= next_frame and self.pause_level != 3:
                 try:
-                    pkt = (self.screen.frame_damage(self.quality) if self.use_damage
-                           else self.screen.frame(self.quality))
+                    with self._lock:
+                        pkt = (screen.frame_damage(self.quality) if self.use_damage
+                               else screen.frame(self.quality))
                     send_msg(conn, ks.seal(AAD_S2C, b"\x02" + pkt))
-                    self.stats["frames"] += 1
-                    self.stats["bytes"] += len(pkt)
+                    with self._lock:
+                        self.stats["frames"] += 1
+                        self.stats["bytes"] += len(pkt)
                 except OSError:
                     return
                 next_frame = time.time() + interval
 
-    def _apply(self, plain):
+    def _apply(self, plain, sid=None):
         if not plain:
             return
         if self.pause_level == 3:
             return          # 只冻结输入画面：键鼠不落地，帧也不发（在 _session 里挡）
         t = plain[0]
+        if sid is None:
+            return          # 没会话号的调用只可能来自控制台，不走仲裁
+        # 多人同时连的时候，输入走仲裁：同一时刻只有一个会话能动键鼠，
+        # 否则两路鼠标互相抢位置。没抢到租约的那一路这一次输入直接丢。
+        if not self._arb.acquire(sid):
+            return
         try:
             if t == 0x10:
                 x, y = struct.unpack(">HH", plain[1:5])
-                self.inp.move(x, y)
+                self._arb.inject(sid, self.inp.move, x, y)
             elif t == 0x11:
-                self.inp.button(plain[1], bool(plain[2]))
+                self._arb.inject(sid, self.inp.button, plain[1], bool(plain[2]))
             elif t == 0x12:
                 down = plain[1]
                 n = struct.unpack(">H", plain[2:4])[0]
-                self.inp.key(plain[4:4 + n].decode("utf-8"), bool(down))
+                self._arb.inject(sid, self.inp.key,
+                                 plain[4:4 + n].decode("utf-8"), bool(down))
             elif t == 0x13:
-                self.inp.scroll(struct.unpack(">h", plain[1:3])[0])
+                self._arb.inject(sid, self.inp.scroll,
+                                 struct.unpack(">h", plain[1:3])[0])
             elif t == 0x04:
                 self.screen.prev = None
-            self.stats["events"] += 1
+            with self._lock:
+                self.stats["events"] += 1
+        except lease.Denied:
+            pass            # 另一个会话正拿着租约，这次丢弃，不报错
         except Exception as e:
             self._log("注入失败：%r" % (e,))
 

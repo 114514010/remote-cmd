@@ -235,6 +235,7 @@ def fail_locked(peer_pub=""):
 
 def note_fail(peer_pub=""):
     _load_fail()
+    _tick_global()
     _fail_cache["n"] += 1
     _fail_cache["last"] = time.time()
     if peer_pub:
@@ -261,7 +262,9 @@ def fail_alert():
 # 25 毫秒一次、零拦截。口令是第一道门槛，裸着比配对码裸着更致命。
 # 桶按来源 IP 分，键名加 auth: 前缀，和配对码的 pub 桶互不干扰。
 _AUTH_MAX = 10         # 同一 IP 连续错 10 次
-_AUTH_LOCK = 60        # 锁 60 秒
+_AUTH_LOCK = 30        # 锁 30 秒。不能长：同一 NAT 后面的人会互相连累，
+                       # 30 秒是「够挡爆破」和「别让整栋楼等太久」的折中。
+                       # 30 秒 × 每 10 次 = 每小时 1200 次，10^6 空间要 833 小时。
 
 
 def _auth_key(ip):
@@ -288,6 +291,38 @@ def auth_fail(ip):
 
 def auth_ok(ip):
     note_ok(_auth_key(ip))
+
+
+# ------------------------------------------------- 全局软降速（多 IP 分布刷）
+# 按 IP 分桶挡不住换 IP 的分布式爆破。全局计数不能用来「拒绝」——那等于
+# 让任何人用错口令把所有人锁在门外（v5.1 的教训）。所以这里只降速不拒绝：
+# 全局失败超过阈值，每个新连接先睡一会儿，合法用户慢一点，爆破方成本指数涨。
+_GLOBAL_SOFT = 200     # 每分钟全局失败 200 次以上开始降速
+_global_win = {"start": 0.0, "n": 0}
+
+
+def _tick_global():
+    now = time.time()
+    if now - _global_win["start"] > 60:
+        _global_win["start"] = now
+        _global_win["n"] = 0
+    _global_win["n"] += 1
+
+
+def global_rate():
+    """最近一分钟的全局失败次数（低于阈值时一律返回 0）。"""
+    now = time.time()
+    if now - _global_win["start"] > 60:
+        return 0
+    return _global_win["n"]
+
+
+def soft_delay():
+    """该让新连接先睡多少秒。0 = 不用睡。只拖慢，不拒绝。"""
+    r = global_rate()
+    if r < _GLOBAL_SOFT:
+        return 0.0
+    return min(2.0, 0.5 * ((r // _GLOBAL_SOFT)))
 
 
 # ----------------------------------------------------------------- 对端库

@@ -33,6 +33,12 @@ MAGIC = b"RCMEM1\n"
 AAD = b"rcmemo1"
 ITERS = 200000
 
+# 导入时 iters 来自文件，是不可信输入。不设上限的话，一个 103 字节的 .rcm
+# 把 iters 写成 0xFFFFFFFF，PBKDF2 就要跑 40 亿轮——导入一次 70 多分钟，
+# 看着像卡死。下限是防「降级到 1 轮」的假文件，上限比默认值宽 25 倍留余量。
+ITERS_MIN = 1000
+ITERS_MAX = 5000000
+
 
 # ---------------------------------------------------------------- 存储
 def store_dir():
@@ -258,10 +264,16 @@ def import_encrypted(path, password):
     if not blob.startswith(MAGIC):
         raise ValueError("不是 remote-cmd 备忘加密文件")
     off = len(MAGIC)
+    if len(blob) < off + 32 + 16:
+        raise ValueError("文件太短，不是完整的 .rcm")
     salt = blob[off:off + 16]
     iters = struct.unpack(">I", blob[off + 16:off + 20])[0]
     nonce = blob[off + 20:off + 32]
     ct = blob[off + 32:]
+    if not (ITERS_MIN <= iters <= ITERS_MAX):
+        raise ValueError("文件里的迭代次数 %d 超出允许范围 %d–%d："
+                         "要么文件坏了，要么是拿来耗你 CPU 的"
+                         % (iters, ITERS_MIN, ITERS_MAX))
     key = _derive(password, salt, iters)
     payload = seal.aead_open(key, nonce, AAD, ct)     # 密码错/PBKDF2 不匹配 → ValueError
     return json.loads(payload.decode("utf-8")).get("items", [])

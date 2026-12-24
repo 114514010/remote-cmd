@@ -1,4 +1,4 @@
-# remote-cmd v5.4
+# remote-cmd v5.5
 
 三端（Windows / Linux / Android）远程控制：命令行 + 远程桌面互控。
 **只用于你本人拥有的设备之间互控。** 给别人的机器装不在授权范围内。
