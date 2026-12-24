@@ -1,4 +1,4 @@
-# remote-cmd v4.8
+# remote-cmd v4.9
 
 三端（Windows / Linux / Android）远程控制：命令行 + 远程桌面互控。
 **只用于你本人拥有的设备之间互控。** 给别人的机器装不在授权范围内。
@@ -179,6 +179,14 @@ Windows 下会自动挑 `pythonw.exe`，开机不会闪黑框。
 撤销一条配对：`python3 pairing.py remove <id>`，立刻生效，不用重启服务。
 完整模型见 [docs/SECURITY.txt](docs/SECURITY.txt)。
 
+## 抗量子（ML-KEM-768）
+
+会话密钥 = HKDF(X25519 共享值 + ML-KEM-768 共享值 + SHA256(口令))。
+攻击者要破必须同时破掉椭圆曲线离散对数和格问题，一条倒了另一条还在。
+实现在 `core/mlkem.py`（纯 Python，零依赖，FIPS 203），正确性由
+`tools/check_mlkem.py` 与 kyber_py 做 100 轮双向互操作验证。
+换钥时也会重跑一次，抗量子覆盖整个会话而不是只有开头。
+
 ## 运行身份（不用 root）
 
 `python3 svcmode.py install` 把被控端装成当前用户的 systemd 服务：
@@ -186,7 +194,7 @@ Windows 下会自动挑 `pythonw.exe`，开机不会闪黑框。
 `ProtectSystem=strict` + `ProtectHome=read-only` 只放行 `~/.config/remote-cmd`，
 `CapabilityBoundingSet=` 清空。root 下会拒绝安装。细节见 `docs/SECURITY.txt` 第九节。
 
-## 协议版本（v4.8 起不兼容旧版）
+## 协议版本（v4.9 起不兼容旧版）
 
 密钥协商升级为「随机盐(32) + 口令 SHA256 混合 + 双向密钥分离」，握手包从 68 字节变 100 字节。
 **三端必须同版本**，混版本连不上——服务端日志会写「握手包长 x，只认 100」。

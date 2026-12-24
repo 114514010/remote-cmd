@@ -41,6 +41,7 @@ try:
 except Exception:      # 非 X11 平台
     x11input = None
 import framed
+import mlkem
 try:                    # 只有 Linux 端才有 X11 后端
     import x11screen
 except Exception:
@@ -118,29 +119,37 @@ def _hmac(psk, body):
     return hmac.new(psk.encode("utf-8"), body, hashlib.sha256).digest()
 
 
-def _derive(shared, psk, salt, ceph, spub):
-    """会话密钥派生：ECDH 共享值 + 口令 → 双向各一把。
+def _derive(shared, psk, salt, ceph, spub, pq):
+    """会话密钥派生：X25519 共享值 + ML-KEM 共享值 + 口令 → 双向各一把。
 
-    salt  = 客户端随包发来的 32 字节随机数 + 双方临时公钥（64 字节），每连接唯一
-    ikm   = ECDH 共享值 + SHA256(口令)，口令以定长形式参与，不泄露口令长度
-    info  = rc4-desktop/v3，和老版本域分离，老版本就算包格式撞上也算不出同一把密钥
+    shared = X25519(临时私钥, 对方临时公钥)
+    pq     = ML-KEM-768 的共享密钥（抗量子那一半）
+    psk_key= SHA256(口令)，定长参与，不泄露口令长度
+    salt   = 客户端随机数(32) + 双方临时公钥(64)，每连接唯一
+    info   = rc4-desktop/v4，域分离
 
-    两把密钥分别给 C->S 和 S->C，反射回来的密文用错的密钥解，tag 直接不过。
+    两把密钥分别给 C->S 和 S->C：反射回来的密文用错的密钥解，tag 直接不过。
+    X25519 和 ML-KEM 的共享值都进了 ikm，所以攻击者必须同时破掉两条假设
+    才能算出会话密钥——一条倒了，另一条还在。
     """
     psk_key = hashlib.sha256(psk.encode("utf-8")).digest()
-    prk = seal.hkdf(shared + psk_key, salt + ceph + spub, KDF_INFO + b"/v3", 64)
+    prk = seal.hkdf(shared + pq + psk_key, salt + ceph + spub,
+                    KDF_INFO + b"/v4", 64)
     return Cipher(prk[:32]), Cipher(prk[32:])
 
 
-def _rekey_derive(kc_key, ks_key, sd, dh):
-    """换钥：静态 DH + 新一对临时密钥的 DH，一起混进新密钥。
+def _rekey_derive(kc_key, ks_key, sd, dh, pq):
+    """换钥：静态 DH + 新一对临时 DH + 新一次 ML-KEM，一起混进新密钥。
 
     sd = X25519(本机长期私钥, 对方长期公钥)，配对通过后双方都能算，值相同。
-    静态 DH 把会话密钥绑到设备身份上：口令泄漏但对方拿不到那台设备的长期私钥，
-    照样算不出会话密钥。临时 DH 让换钥后的前向保密也刷新一遍。
+    静态 DH 把会话密钥绑到设备身份：口令泄漏但拿不到那台设备的长期私钥，
+    照样算不出会话密钥。
+    dh = 这一轮新生成的临时密钥对，刷新经典前向保密。
+    pq = 这一轮新做的一次 ML-KEM，刷新抗量子那一半——不然抗量子只覆盖握手初期，
+         长连接跑几个小时后段的画面对「先录后解」就没有保护了。
     """
-    prk = seal.hkdf(kc_key + ks_key + sd + dh, b"rc4-rekey",
-                    b"rc4-rekey/v1", 64)
+    prk = seal.hkdf(kc_key + ks_key + sd + dh + pq, b"rc4-rekey",
+                    b"rc4-rekey/v2", 64)
     return Cipher(prk[:32]), Cipher(prk[32:])
 
 
@@ -157,18 +166,24 @@ def server_handshake(conn, psk, timeout=6.0):
             first = msgs[0]
     if len(first) < 4 or first[:4] != MAGIC_C:
         raise LinkError("握手包格式不对")
-    if len(first) != 100:
-        raise LinkError("握手包长 %d，只认 100：这个客户端是旧版（v4.7 之前）。"
-                        "密钥协商已升级为「随机盐 + 口令混合 + 双向密钥分离」，"
-                        "三端必须同时升到同一版本" % len(first))
+    want = 4 + 32 + 32 + mlkem.EK_SIZE + 32
+    if len(first) != want:
+        raise LinkError("握手包长 %d，只认 %d：对端是旧版。"
+                        "v4.9 起密钥协商混入 ML-KEM-768（抗量子），"
+                        "三端必须同时升到同一版本" % (len(first), want))
     ceph, salt = first[4:36], first[36:68]
-    if not hmac.compare_digest(first[68:100], _hmac(psk, first[:68])):
+    ek = first[68:68 + mlkem.EK_SIZE]
+    if not hmac.compare_digest(first[-32:], _hmac(psk, first[:-32])):
         raise LinkError("握手 MAC 不符：口令不对（或对方没有口令）")
     sk, spub = seal.gen_keypair()
-    body = MAGIC_S + spub
+    try:
+        pq, ct = mlkem.encaps(ek)
+    except ValueError as e:
+        raise LinkError("对端的 ML-KEM 公钥不合法：%s" % e)
+    body = MAGIC_S + spub + ct
     send_msg(conn, body + _hmac(psk, body + ceph + salt))
     shared = seal.x25519(sk, ceph)
-    kc, ks = _derive(shared, psk, salt, ceph, spub)
+    kc, ks = _derive(shared, psk, salt, ceph, spub, pq)
     conn.settimeout(None)
     return kc, ks
 
@@ -177,7 +192,8 @@ def client_handshake(conn, psk, timeout=6.0):
     conn.settimeout(timeout)
     sk, cpub = seal.gen_keypair()
     salt = os.urandom(32)                       # 每次连接一个新随机盐
-    body = MAGIC_C + cpub + salt
+    ek, dk = mlkem.keygen()                     # 抗量子那一半
+    body = MAGIC_C + cpub + salt + ek
     send_msg(conn, body + _hmac(psk, body))
     fr = FrameReader()
     msgs = []
@@ -188,13 +204,17 @@ def client_handshake(conn, psk, timeout=6.0):
         msgs = fr.feed(d)
     msg = msgs[0]
     leftover = msgs[1:]
-    if len(msg) != 68 or msg[:4] != MAGIC_S:
-        raise LinkError("握手应答格式不对")
+    want = 4 + 32 + mlkem.CT_SIZE + 32
+    if len(msg) != want or msg[:4] != MAGIC_S:
+        raise LinkError("握手应答格式不对（长 %d，只认 %d）：对端可能是旧版"
+                        % (len(msg), want))
     spub = msg[4:36]
-    if not hmac.compare_digest(msg[36:68], _hmac(psk, msg[:36] + cpub + salt)):
+    ct = msg[36:36 + mlkem.CT_SIZE]
+    if not hmac.compare_digest(msg[-32:], _hmac(psk, msg[:-32] + cpub + salt)):
         raise LinkError("握手应答 MAC 不符：口令不对")
+    pq = mlkem.decaps(dk, ct)
     shared = seal.x25519(sk, spub)
-    kc, ks = _derive(shared, psk, salt, cpub, spub)
+    kc, ks = _derive(shared, psk, salt, cpub, spub, pq)
     conn.settimeout(None)
     # 服务端常常把应答和元信息帧一起发过来，剩下的必须交回调用方，不能丢
     return kc, ks, leftover
@@ -528,7 +548,8 @@ class DeskServer:
         等 ACK 期间收到的事件照常执行，不丢输入。
         """
         sk, spub = seal.gen_keypair()
-        send_msg(conn, ks.seal(AAD_S2C, bytes([T_REKEY]) + spub))
+        ek, dk = mlkem.keygen()
+        send_msg(conn, ks.seal(AAD_S2C, bytes([T_REKEY]) + spub + ek))
         fr = FrameReader()
         deadline = time.time() + 10.0
         while True:
@@ -546,9 +567,11 @@ class DeskServer:
                     plain = kc.open(AAD_C2S, blob)
                 except ValueError:
                     continue
-                if plain and plain[0] == T_REKEY_ACK and len(plain) >= 33:
+                if (plain and plain[0] == T_REKEY_ACK
+                        and len(plain) >= 33 + mlkem.CT_SIZE):
                     dh = seal.x25519(sk, plain[1:33])
-                    return _rekey_derive(kc.key, ks.key, sd, dh)
+                    pq = mlkem.decaps(dk, plain[33:33 + mlkem.CT_SIZE])
+                    return _rekey_derive(kc.key, ks.key, sd, dh, pq)
                 self._apply(plain)
 
     def _session(self, conn, addr, stop):
@@ -733,10 +756,12 @@ class DeskClient:
 
         ACK 用旧密钥发，发完才切；对端也是收到 ACK 才切，两边切换点一致。
         """
+        spub = plain[1:33]
+        pq, ct = mlkem.encaps(plain[33:33 + mlkem.EK_SIZE])
         sk, cpub = seal.gen_keypair()
-        self._send(bytes([T_REKEY_ACK]) + cpub)
+        self._send(bytes([T_REKEY_ACK]) + cpub + ct)
         self.kc, self.ks = _rekey_derive(self.kc.key, self.ks.key, self._sd,
-                                         seal.x25519(sk, plain[1:33]))
+                                         seal.x25519(sk, spub), pq)
 
     def _rekey_cli(self, s, sd, pending=()):
         """连上后等第一次换钥（服务端发起），完成前不进入正常收帧。
@@ -754,7 +779,7 @@ class DeskClient:
                     plain = self.ks.open(AAD_S2C, blob)
                 except ValueError:
                     continue
-                if plain[0] == T_REKEY and len(plain) >= 33:
+                if plain[0] == T_REKEY and len(plain) >= 33 + mlkem.EK_SIZE:
                     self._on_rekey(plain)
                     return self.kc, self.ks
             d = s.recv(65536)
@@ -799,7 +824,7 @@ class DeskClient:
         for blob in self.fr.feed(d):
             wire += len(blob)
             plain = self.ks.open(AAD_S2C, blob)
-            if plain[0] == T_REKEY and len(plain) >= 33:
+            if plain[0] == T_REKEY and len(plain) >= 33 + mlkem.EK_SIZE:
                 self._on_rekey(plain)
                 continue
             if plain[0] == 0x02:
@@ -830,7 +855,7 @@ class DeskClient:
                 if not plain:
                     continue
                 t = plain[0]
-                if t == T_REKEY and len(plain) >= 33:
+                if t == T_REKEY and len(plain) >= 33 + mlkem.EK_SIZE:
                     self._on_rekey(plain)
                     continue
                 if t == T_STDOUT:
