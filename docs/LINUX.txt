@@ -28,23 +28,23 @@ remote-cmd linux 包
   可选：libXdamage（提速）、libXrandr（多屏）、libpulse（音频）。
 
 二、被控（让别人看你这台）
-  python3 rdlink.py serve --port 7950 --token 自己起个口令 --fps 30 --damage
+  python3 rdlink.py serve --port 7950 --token-file ./token --fps 30 --damage
   日志里能看到  抓屏=XShm  或者  抓屏=XGetImage，后者慢一点但也能用。
   起来的同时右下角会弹出提示条 + 3.5 秒 toast，不会静默。
 
 三、主控（你看别人）
-  python3 gui_pro.py --port 7950 --token 同一个口令
+  python3 gui_pro.py --port 7950 --token-file ./token
     F5 重画、F11 全屏、Esc 松开按键、画面区点击会转发到远端。
     小屏自动缩到 1/2 或 1/3，要原尺寸加 --scale 1。
-  命令行版：python3 rdlink.py client --port 7950 --token 口令
+  命令行版：python3 rdlink.py client --port 7950 --token-file ./token
 
 四、标准 VNC（RealVNC / Remmina / TigerVNC 直接连）
   python3 vnc_server.py --port 5901
   默认只监听 127.0.0.1。要让别人连加 --allow-nonlocal，会打告警，风险自己判断。
 
 五、文件 / 剪贴板 / 音频 / 仲裁
-  python3 filex.py serve --port 7801 --token 口令 --root /tmp/share
-  python3 filex.py put --local ./a.bin --remote a.bin --token 口令
+  python3 filex.py serve --port 7801 --token-file ./token --root /tmp/share
+  python3 filex.py put --local ./a.bin --remote a.bin --token-file ./token
   python3 clip.py set "文本"          # 这个进程要一直开着
   python3 audio.py devs
   python3 lease.py
@@ -59,6 +59,25 @@ remote-cmd linux 包
   - XDamage 要 XFlush + XPending。
   - Tk 的 Label/Button 在某些 X 环境会 abort，GUI 全画在 Canvas 上（tk.Menu 也同理）。
   - 别用 pkill -f python3，会把自己杀掉。
+
+
+八、远程命令 + 常驻控制台
+  serve 起来先问怎么跑（没终端就等 30 秒，自动后台；自启不会被卡住）：
+      1) 后台跑（daemon）—— 终端还给你
+      2) 前台常驻 —— 能看控制端发来的每条命令和输出，能随时掐住它
+  常驻控制台：status / pause [1|2|3] / resume / peers / revoke <指纹> /
+              audit [n] / exec <命令> / quit
+      pause 1  断当前会话        pause 2  全面冻结（新连接也不接）
+      pause 3  只冻结输入画面，连接保留
+  远程命令默认关，要显式开：
+      --exec deny   命中危险清单直接拒（建议起点）
+      --exec ask    命中清单先问，15 秒没人答就拒
+      --exec allow  全放
+  危险清单 ~/.config/remote-cmd/deny.txt，一行一个正则，首次启动自动生成，
+  可以加可以删，改完不用重启。
+  控制端：python3 rdlink.py client --host 1.2.3.4 --port 7950 \
+              --token-stdin --exec "systemctl status nginx"
+  退出码 / stdout / stderr 分开回显；被拒时打印原因，退出码 4。
 
 
 开机自启 + 强制可见提示

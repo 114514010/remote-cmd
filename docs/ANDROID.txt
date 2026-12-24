@@ -29,11 +29,11 @@ remote-cmd android 包
   它会逐项报：Termux / root(su) / screencap / input 有没有，以及能当被控还是只能当控制端。
 
 三、被控（需 root）
-  python3 android_agent.py serve --port 7950 --token 自己起个口令 --fps 30
+  python3 android_agent.py serve --port 7950 --token-file ./token --fps 30
   起来后通知栏会常驻一条通知，不会静默。
 
 四、主控（任何 Android 都能跑）
-  python3 android_agent.py client --host 1.2.3.4 --port 7950 --token 口令
+  python3 android_agent.py client --host 1.2.3.4 --port 7950 --token-file ./token
 
 五、薄 APK 壳
   见 android/README.md。思路是把 python 解释器和这几个 py 塞进 assets，

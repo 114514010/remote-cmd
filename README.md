@@ -179,6 +179,48 @@ Windows 下会自动挑 `pythonw.exe`，开机不会闪黑框。
 撤销一条配对：`python3 pairing.py remove <id>`，立刻生效，不用重启服务。
 完整模型见 [docs/SECURITY.txt](docs/SECURITY.txt)。
 
+## 远程命令 + 常驻控制台
+
+`serve` 起来先问你怎么跑（没有终端就等 30 秒，自动按后台走，绝不卡住自启）：
+
+```
+1) 后台跑（daemon）—— 转后台，终端还给你，可以接着敲别的命令
+2) 前台常驻 —— 在这里看着它跑，能看到控制端发来的每条命令和输出，也能随时掐住它
+```
+
+选 2 之后是常驻控制台：
+
+| 命令 | 作用 |
+|---|---|
+| `status` | 端口 / 暂停级别 / 帧数 / 被拒数 |
+| `pause [1\|2\|3]` | 1 断当前会话；2 全面冻结（连新连接也不接）；3 只冻结输入画面，连接保留 |
+| `resume` | 恢复 |
+| `peers` | 已授权设备 |
+| `revoke <指纹>` | 当场撤销一台 |
+| `audit [n]` | 最近 n 条审计事件 |
+| `exec <命令>` | 在本机直接跑一条（同样过危险判定） |
+| `quit` | 停服务退出 |
+
+远程命令（exec 通道）**默认关**，要显式开：
+
+```
+--exec deny    命中危险清单直接拒（建议从这个开始）
+--exec ask     命中危险清单先问，15 秒没人答就拒
+--exec allow   全放
+```
+
+危险清单在 `~/.config/remote-cmd/deny.txt`（Windows 走 `%APPDATA%\remote-cmd\`），
+一行一个正则，首次启动自动生成。加、删、注释都行，改完不用重启。
+
+控制端：
+
+```bash
+python3 rdlink.py client --host 1.2.3.4 --port 7901 --token-stdin \
+    --exec "systemctl status nginx"
+```
+
+退出码、stdout、stderr 会分开回显；被拒时打印拒绝原因，退出码 4。
+
 ## 校验下载包（S4）
 
 每个 Release 附 `SHA256SUMS`，一条命令验完三个包：

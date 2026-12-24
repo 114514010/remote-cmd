@@ -31,11 +31,11 @@ remote-cmd windows 包
   它会用 FakeWinScreen 跑完握手、编码、注入回读，全过才算这一端链路正常。
 
 三、被控（让别的端看你这台）
-  python win_agent.py serve --port 7950 --token 自己起个口令 --fps 30
+  python win_agent.py serve --port 7950 --token-file ./token --fps 30
   起来后托盘出现图标 + 立刻弹气泡，不会静默。
 
 四、主控（你看别人）
-  python gui_pro.py --port 7950 --token 同一个口令
+  python gui_pro.py --port 7950 --token-file ./token
     F5 重画、F11 全屏、Esc 松开按键、画面区点击转发到远端。
     --scale 1 强制原尺寸，不给就按屏幕自动缩。
 

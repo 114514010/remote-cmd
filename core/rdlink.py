@@ -32,6 +32,7 @@ import select
 import socket
 import struct
 import sys
+import threading
 import time
 
 import seal
@@ -64,9 +65,24 @@ T_PAIR_DENY = 0x23      # + 原因
 T_PAIR_CODE = 0x24      # S->C 请控制端输入配对码
 T_PAIR_CODE_IN = 0x25   # C->S 6 位 ascii
 
+# exec 通道（默认 off，--exec 显式开）。只在配对通过之后才可用。
+T_EXEC = 0x30           # C->S 命令行 utf-8
+T_STDOUT = 0x31         # S->C >i 退出码 + >I out 长度 + out + err
+T_EXEC_DENY = 0x32      # S->C 拒绝原因 utf-8
+EXEC_ASK_TIMEOUT = 15.0 # 打断档：没人应答就拒
+EXEC_MAX_OUT = 256 << 10
+
 
 class LinkError(RuntimeError):
     pass
+
+
+def _dec(b):
+    if not b:
+        return ""
+    if isinstance(b, (bytes, bytearray)):
+        return b.decode("utf-8", "replace")
+    return str(b)
 
 
 # ------------------------------------------------------------------ 分帧
@@ -164,7 +180,8 @@ class DeskServer:
     def __init__(self, psk, bind="127.0.0.1", port=7901, fps=8.0,
                  quality="light", tile=64, display=None, verbose=True,
                  use_damage=True, use_shm=True, screen=None, inp=None,
-                 on_pair=None, pair_ttl=60.0):
+                 on_pair=None, pair_ttl=60.0,
+                 exec_policy="off", console=None):
         if not psk:
             raise LinkError("没有口令就不给开桌面（拒绝启动）")
         self.psk = psk
@@ -184,11 +201,103 @@ class DeskServer:
         self.pair_ttl = pair_ttl      # 等控制端输码的时长，超时即拒
         self.screen = None
         self.inp = None
-        self.stats = {"frames": 0, "bytes": 0, "events": 0, "denied": 0}
+        self.stats = {"frames": 0, "bytes": 0, "events": 0, "denied": 0,
+                      "exec": 0, "exec_deny": 0}
+        self.exec_policy = exec_policy   # off / allow / ask / deny
+        self.console = console           # 常驻控制台，可为 None
+        self.pause_level = 0             # 0 正常 / 1 断会话 / 2 全面冻结 / 3 只冻结输入画面
+        self._stop_ev = None
 
     def _log(self, *a):
         if self.verbose:
             print("[desk-srv]", *a, flush=True)
+
+    # ---------------------------------------------------------- 停止
+    def request_stop(self):
+        """控制台 quit / 托盘都能调。"""
+        if self._stop_ev is not None:
+            self._stop_ev.set()
+
+    # ---------------------------------------------------------- 本机执行
+    def run_local(self, cmd, timeout=30.0):
+        """在这台机器上跑一条命令，返回 (rc, stdout, stderr)。控制台 exec 用。"""
+        import subprocess
+        try:
+            p = subprocess.run(cmd, shell=True, capture_output=True,
+                               timeout=timeout, cwd=os.path.expanduser("~"))
+        except subprocess.TimeoutExpired as e:
+            return 124, _dec(e.stdout), "超时 %ds" % timeout
+        except Exception as e:
+            return 126, "", repr(e)
+        return p.returncode, _dec(p.stdout), _dec(p.stderr)
+
+    # ---------------------------------------------------------- exec 通道
+    def _ask_human(self, cmd, why):
+        """打断档：在本机问一句。没人答就拒。"""
+        c = self.console
+        if c is None:
+            return False        # 后台没人看着，直接拒
+        c.out("[?] 控制端要执行：%s" % cmd)
+        c.out("    %s" % why)
+        c.out("    %d 秒内在控制台输 yes 放行；输别的、或者不管，都拒"
+              % int(EXEC_ASK_TIMEOUT))
+        end = time.time() + EXEC_ASK_TIMEOUT
+        while time.time() < end:
+            try:
+                line = c.inbox.get(timeout=0.5)
+            except Exception:
+                continue
+            return line.strip().lower() in ("yes", "y", "是")
+        return False
+
+    def _send_exec(self, conn, key, t, payload=b"", rc=0, out="", err=""):
+        if t == T_EXEC_DENY:
+            body = bytes([t]) + (payload or b"")
+        else:
+            ob = out.encode("utf-8", "replace")[:EXEC_MAX_OUT]
+            eb = err.encode("utf-8", "replace")[:EXEC_MAX_OUT]
+            body = bytes([t]) + struct.pack(">iI", int(rc), len(ob)) + ob + eb
+        try:
+            send_msg(conn, _seal(key, AAD_S2C, body))
+        except OSError:
+            pass
+
+    def _handle_exec(self, conn, key, cmd):
+        import audit
+        import execgate
+        self.stats["exec"] += 1
+        verdict, why = execgate.decide(cmd, self.exec_policy)
+        if self.console is not None:
+            self.console.cmd(cmd, verdict)
+        self._log("exec 请求 %r → %s" % (cmd[:120], verdict))
+
+        if verdict == "off":
+            self.stats["exec_deny"] += 1
+            self._send_exec(conn, key, T_EXEC_DENY,
+                            "本机没开 exec 通道（--exec off）".encode())
+            audit.record("exec.deny", detail=("通道未开：%s" % cmd)[:160])
+            return
+        if verdict == "deny":
+            self.stats["exec_deny"] += 1
+            self._send_exec(conn, key, T_EXEC_DENY, why.encode())
+            audit.record("exec.deny", detail=("%s ← %s" % (why, cmd))[:160])
+            if self.console is not None:
+                self.console.denied(cmd, why)
+            return
+        if verdict == "ask" and not self._ask_human(cmd, why):
+            self.stats["exec_deny"] += 1
+            self._send_exec(conn, key, T_EXEC_DENY,
+                            ("本机没人放行（%s）" % why).encode())
+            audit.record("exec.deny", detail=("无人放行：%s" % cmd)[:160])
+            if self.console is not None:
+                self.console.denied(cmd, "没人放行")
+            return
+
+        rc, out, errout = self.run_local(cmd)
+        audit.record("exec.run", detail=("%s → rc=%d" % (cmd, rc))[:160])
+        if self.console is not None:
+            self.console.out_of("(rc=%d) %s" % (rc, (out or errout or "（无输出）")))
+        self._send_exec(conn, key, T_STDOUT, rc=rc, out=out, err=errout)
 
     def serve_forever(self, stop=None):
         if self._screen_in is not None:
@@ -212,10 +321,14 @@ class DeskServer:
         self._log("监听 %s:%d  %dx%d  fps=%.1f quality=%s  抓屏=%s"
                   % (self.bind, self.port, self.screen.width, self.screen.height,
                      self.fps, self.quality, self.backend))
+        self._stop_ev = stop
         try:
             while True:
                 if stop is not None and stop.is_set():
                     break
+                if self.pause_level == 2:
+                    time.sleep(0.2)      # 全面冻结：连 accept 都不做
+                    continue
                 r, _, _ = select.select([ls], [], [], 0.5)
                 if not r:
                     continue
@@ -335,6 +448,8 @@ class DeskServer:
                            "quality": self.quality, "proto": "rc4-desktop",
                            "name": socket.gethostname()}).encode()
         send_msg(conn, _seal(key, AAD_S2C, b"\x01" + meta))
+        if self.pause_level in (1, 2):
+            raise LinkError("本机已暂停（%d 级），先 resume 再连" % self.pause_level)
         fr = FrameReader()
         self.screen.prev = None
         next_frame = time.time()
@@ -359,8 +474,14 @@ class DeskServer:
                     except ValueError as e:
                         self._log("事件解密失败，丢弃：%s" % e)
                         continue
-                    self._apply(plain)
-            if time.time() >= next_frame:
+                    if plain and plain[0] == T_EXEC:
+                        self._handle_exec(conn, key,
+                                          plain[1:].decode("utf-8", "replace"))
+                    else:
+                        self._apply(plain)
+            if self.pause_level == 1:
+                raise LinkError("本机暂停：断开当前会话")
+            if time.time() >= next_frame and self.pause_level != 3:
                 try:
                     pkt = (self.screen.frame_damage(self.quality) if self.use_damage
                            else self.screen.frame(self.quality))
@@ -374,6 +495,8 @@ class DeskServer:
     def _apply(self, plain):
         if not plain:
             return
+        if self.pause_level == 3:
+            return          # 只冻结输入画面：键鼠不落地，帧也不发（在 _session 里挡）
         t = plain[0]
         try:
             if t == 0x10:
@@ -522,6 +645,39 @@ class DeskClient:
                 cnt += 1
         return out, cnt, wire
 
+    def exec_cmd(self, cmd, timeout=None):
+        """在被控端执行一条命令。
+
+        返回 (rc, out, err)；被拒时 rc 为 None，err 里是被拒原因。
+        """
+        if not self.sock:
+            raise LinkError("还没连上，先 connect()")
+        self._send(bytes([T_EXEC]) + cmd.encode("utf-8"))
+        deadline = time.time() + (timeout if timeout else max(60.0, self.timeout))
+        while time.time() < deadline:
+            r, _, _ = select.select([self.sock], [], [], 0.3)
+            if not r:
+                continue
+            d = self.sock.recv(1 << 20)
+            if not d:
+                raise LinkError("对端在回命令结果之前断开了")
+            for blob in self.fr.feed(d):
+                plain = _open(self.skey, AAD_S2C, blob)
+                if not plain:
+                    continue
+                t = plain[0]
+                if t == T_STDOUT:
+                    rc = struct.unpack(">i", plain[1:5])[0]
+                    n = struct.unpack(">I", plain[5:9])[0]
+                    out = plain[9:9 + n].decode("utf-8", "replace")
+                    return rc, out, plain[9 + n:].decode("utf-8", "replace")
+                if t == T_EXEC_DENY:
+                    return None, "", plain[1:].decode("utf-8", "replace")
+                if t == 0x02:
+                    w, h, rgb = framed.decode_frame(plain[1:], self.prev)
+                    self.prev = rgb
+        raise LinkError("等命令结果超时了")
+
     def close(self):
         if self.sock:
             try:
@@ -638,6 +794,101 @@ def _resolve_token(a, ap):
     return t
 
 
+def _daemonize():
+    """转后台。父进程直接消失（终端立刻还回去），只剩脱离会话的后台进程继续跑。"""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if sys.platform.startswith("win"):
+        import subprocess
+        argv = [x for x in sys.argv[1:] if x not in ("--daemon",)]
+        argv.append("--_daemon_child")
+        fl = 0
+        for n in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP"):
+            fl |= int(getattr(subprocess, n, 0))
+        subprocess.Popen([sys.executable] + argv, creationflags=fl,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+        os._exit(0)
+
+    if os.fork() > 0:
+        os._exit(0)             # 第一次 fork：终端立刻回来
+    os.setsid()                 # 脱离控制终端
+    if os.fork() > 0:
+        os._exit(0)             # 第二次 fork：永远拿不到终端
+    fd = os.open(os.devnull, os.O_RDWR)
+    for i in (0, 1, 2):
+        os.dup2(fd, i)
+    if fd > 2:
+        os.close(fd)
+
+
+def serve(a):
+    """serve 入口：先问清怎么跑（后台/常驻、exec 档位），再起服务。"""
+    import console
+    import execgate
+    import notice
+
+    execgate.ensure_config()
+
+    policy = a.exec_policy
+    mode = a.run_mode
+
+    if getattr(a, "_daemon_child", False):
+        mode = "daemon"
+        policy = policy or "off"
+    else:
+        if mode is None:
+            mode = console.ask_run_mode(a.port)
+        if policy is None:
+            policy = console.ask_exec_policy()
+    if policy not in execgate.POLICIES:
+        policy = "off"
+
+    sys.stdout.flush()
+
+    if mode == "daemon":
+        n_deny = len(execgate.load_patterns())
+        print("[remote-cmd] 转后台跑。端口 %d，exec=%s，危险清单 %d 条（%s）"
+              % (a.port, policy, n_deny, execgate.config_path()))
+        print("[remote-cmd] 终端还给你。要停：点托盘停止，或 kill 这个进程")
+        _daemonize()
+
+    # 必须看得见（v4.5 硬约束）：托盘 / toast。放在 daemon 化之后，pid 才是真的
+    rc = notice.gate(a.port, a.notice, os.getpid())
+    if rc:
+        return rc
+
+    srv = DeskServer(a.token, bind=a.bind, port=a.port, fps=a.fps,
+                     quality=a.quality, tile=a.tile,
+                     use_damage=a.damage, use_shm=a.shm,
+                     exec_policy=policy)
+
+    if mode == "console":
+        c = console.Console(srv)
+        srv.console = c
+        console.banner(a.port, policy)
+        c.pump()
+        stop = threading.Event()
+        srv._stop_ev = stop
+        th = threading.Thread(target=srv.serve_forever, args=(stop,), daemon=True)
+        th.start()
+        try:
+            while not stop.is_set() and th.is_alive():
+                c.pump()
+                time.sleep(0.2)
+        except KeyboardInterrupt:
+            print("\n[remote-cmd] Ctrl+C，停服务")
+            stop.set()
+        finally:
+            stop.set()
+            c.stop()
+            th.join(3.0)
+        return 0
+
+    srv.serve_forever()
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -656,6 +907,16 @@ def main():
     s1.add_argument("--no-shm", dest="shm", action="store_false")
     s1.add_argument("--notice", default="on", choices=["on", "off", "strict"],
                     help="on=必须弹提示(默认) off=允许静默 strict=弹不出就退出")
+    s1.add_argument("--exec", dest="exec_policy", default=None,
+                    choices=["off", "allow", "ask", "deny"],
+                    help="远程命令策略：off 不开 / allow 全放 / ask 命中危险先问 / deny 直接拒。"
+                         "不给则启动时问一次")
+    s1.add_argument("--daemon", dest="run_mode", action="store_const", const="daemon",
+                    help="后台跑，命令行立刻还给你")
+    s1.add_argument("--foreground", dest="run_mode", action="store_const", const="console",
+                    help="前台常驻，带控制台（看命令、看输出、随时暂停）")
+    s1.add_argument("--_daemon_child", action="store_true", help=argparse.SUPPRESS)
+    s1.set_defaults(run_mode=None)
     s2 = sub.add_parser("client")
     s2.add_argument("--host", default="127.0.0.1")
     s2.add_argument("--port", type=int, default=7901)
@@ -664,6 +925,8 @@ def main():
     s2.add_argument("--token-stdin", action="store_true")
     s2.add_argument("--pair-code", default=None,
                     help="首次配对的 6 位码（不给则交互输入）")
+    s2.add_argument("--exec", dest="exec_cmd", default="",
+                    help="在对端执行一条命令，回显 stdout/stderr/退出码")
     s2.add_argument("--png", default="")
     s2.add_argument("--seconds", type=float, default=5.0)
     s3 = sub.add_parser("selftest")
@@ -674,16 +937,25 @@ def main():
     if a.mode in ("serve", "client"):     # selftest 自己造口令，不该要 --token
         a.token = _resolve_token(a, ap)
     if a.mode == "serve":
-        import notice
-        rc = notice.gate(a.port, a.notice, os.getpid())
-        if rc:
-            return rc
-        DeskServer(a.token, bind=a.bind, port=a.port, fps=a.fps,
-                   quality=a.quality, tile=a.tile,
-                   use_damage=a.damage, use_shm=a.shm).serve_forever()
+        return serve(a)
     elif a.mode == "client":
         c = DeskClient(a.token, a.host, a.port, pair_code=a.pair_code)
         print("meta:", c.connect())
+        if getattr(a, "exec_cmd", ""):
+            rc, out, errout = c.exec_cmd(a.exec_cmd)
+            if rc is None:
+                print("[被拒] %s" % errout)
+                c.close()
+                return 4
+            print("[退出码] %d" % rc)
+            if out:
+                print("--- stdout ---")
+                print(out, end="" if out.endswith("\n") else "\n")
+            if errout:
+                print("--- stderr ---")
+                print(errout, end="" if errout.endswith("\n") else "\n")
+            c.close()
+            return 0
         t0 = time.time()
         n = 0
         nbytes = 0
