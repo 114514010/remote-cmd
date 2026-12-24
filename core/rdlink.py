@@ -552,7 +552,7 @@ class DeskServer:
             send_msg(conn, ks.seal(AAD_S2C, bytes([T_PAIR_OK])))
             self._log("配对复核通过：已授权设备 %s…" % h[:16])
             return sd
-        left = pairing.fail_locked()
+        left = pairing.fail_locked(h)
         if left > 0:
             self._log("配对码已被连续猜错 %d 次，还剩 %d 秒才允许再试"
                       % (pairing._FAIL_MAX, int(left)))
@@ -580,12 +580,12 @@ class DeskServer:
             if pairing.check_code(h, m[1:].decode("ascii", "replace"),
                                   pair_nonce):
                 pairing.add(h, "")
-                pairing.note_ok()
+                pairing.note_ok(h)
                 audit.record("pair.ok", peer=h, detail="本机确认通过")
                 send_msg(conn, ks.seal(AAD_S2C, bytes([T_PAIR_OK])))
                 self._log("配对成功，已写入 peers：%s…" % h[:16])
                 return sd
-            pairing.note_fail()
+            pairing.note_fail(h)
             self._log("配对码不对，还剩 %d 次、全局累计猜错 %d 次"
                       % (3 - i - 1, pairing._fail_cache["n"]))
             send_msg(conn, ks.seal(AAD_S2C, bytes([T_PAIR_CODE])))

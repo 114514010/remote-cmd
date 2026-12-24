@@ -130,11 +130,16 @@ def code_for(peer_pub, my_sk=None, nonce=b""):
 
 
 # ------------------------------------------------- 配对失败节流
-# 6 位码只有 10^6 种，本地一次猜 8 毫秒，不限速两个多小时就能刷完。
+# 6 位码只有 10^6 种，本地一次猜 8 毫秒，不限速一个多小时就能刷完。
 # 计数放在进程外：断连重连、重启服务都清不掉。
-_FAIL_MAX = 5
-_LOCK_SEC = 300
-_fail_cache = {"n": 0, "last": 0.0, "loaded": False}
+#
+# 锁必须按设备分。做成全局锁等于把「防爆破」变成「给你上锁」：
+# 攻击者每 300 秒送 5 次错码，任何新设备就永远配不上对了。
+# 全局计数只留作告警（_GLOBAL_WARN），不参与拦截。
+_FAIL_MAX = 5          # 同一台设备连续错 5 次
+_LOCK_SEC = 300        # 锁 300 秒
+_GLOBAL_WARN = 20      # 全局错 20 次：记审计、让控制台显眼，但不拦人
+_fail_cache = {"peers": {}, "n": 0, "last": 0.0, "loaded": False}
 
 
 def _fail_path():
@@ -148,45 +153,70 @@ def _load_fail():
     try:
         with open(_fail_path(), encoding="utf-8") as f:
             d = json.load(f)
-        _fail_cache["n"] = int(d.get("n", 0))
-        _fail_cache["last"] = float(d.get("last", 0.0))
     except (ValueError, OSError):
-        pass
+        return
+    # 旧格式只有一个全局计数，没法归到某台设备头上：
+    # 只把它当告警基数留着，不继承成任何设备的锁。
+    _fail_cache["n"] = int(d.get("n", 0))
+    _fail_cache["last"] = float(d.get("last", 0.0))
+    for k, v in (d.get("peers") or {}).items():
+        try:
+            _fail_cache["peers"][str(k)] = {"n": int(v["n"]),
+                                            "last": float(v["last"])}
+        except (KeyError, TypeError, ValueError):
+            continue
 
 
 def _save_fail():
     try:
-        _write0600(_fail_path(),
-                   json.dumps({"n": _fail_cache["n"], "last": _fail_cache["last"]}))
+        _write0600(_fail_path(), json.dumps(
+            {"n": _fail_cache["n"], "last": _fail_cache["last"],
+             "peers": _fail_cache["peers"]}, sort_keys=True))
     except OSError:
         pass
 
 
-def fail_locked():
-    """还在锁定期就返回剩余秒数，0 表示可以试。"""
+def fail_locked(peer_pub=""):
+    """这台设备还在锁定期就返回剩余秒数，0 表示可以试。
+
+    必须带 peer_pub。不带就不拦——宁可少拦一次，也不能让某个人
+    用错码把所有人的配对入口锁死。
+    """
     _load_fail()
-    if _fail_cache["n"] < _FAIL_MAX:
+    if not peer_pub:
         return 0.0
-    left = _LOCK_SEC - (time.time() - _fail_cache["last"])
+    b = _fail_cache["peers"].get(peer_pub)
+    if not b or b["n"] < _FAIL_MAX:
+        return 0.0
+    left = _LOCK_SEC - (time.time() - b["last"])
     if left <= 0:
-        _fail_cache["n"], _fail_cache["last"] = 0, 0.0
+        _fail_cache["peers"].pop(peer_pub, None)
         _save_fail()
         return 0.0
     return left
 
 
-def note_fail():
+def note_fail(peer_pub=""):
     _load_fail()
     _fail_cache["n"] += 1
     _fail_cache["last"] = time.time()
+    if peer_pub:
+        b = _fail_cache["peers"].setdefault(peer_pub, {"n": 0, "last": 0.0})
+        b["n"] += 1
+        b["last"] = _fail_cache["last"]
     _save_fail()
 
 
-def note_ok():
+def note_ok(peer_pub=""):
     _load_fail()
-    if _fail_cache["n"]:
-        _fail_cache["n"], _fail_cache["last"] = 0, 0.0
+    if peer_pub and _fail_cache["peers"].pop(peer_pub, None):
         _save_fail()
+
+
+def fail_alert():
+    """全局错码够多就返回 True：给控制台/审计一个显眼的信号。只告警不拦人。"""
+    _load_fail()
+    return _fail_cache["n"] >= _GLOBAL_WARN
 
 
 # ----------------------------------------------------------------- 对端库
