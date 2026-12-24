@@ -219,6 +219,40 @@ def fail_alert():
     return _fail_cache["n"] >= _GLOBAL_WARN
 
 
+# ------------------------------------------------- 口令在线猜节流
+# 配对码有锁了，口令这条路原来一点都没有：实测 20 次错口令 0.5 秒跑完，
+# 25 毫秒一次、零拦截。口令是第一道门槛，裸着比配对码裸着更致命。
+# 桶按来源 IP 分，键名加 auth: 前缀，和配对码的 pub 桶互不干扰。
+_AUTH_MAX = 10         # 同一 IP 连续错 10 次
+_AUTH_LOCK = 60        # 锁 60 秒
+
+
+def _auth_key(ip):
+    return "auth:" + (ip or "?")
+
+
+def auth_locked(ip):
+    """这个来源还要等多少秒。0 = 可以连。"""
+    _load_fail()
+    b = _fail_cache["peers"].get(_auth_key(ip))
+    if not b or b["n"] < _AUTH_MAX:
+        return 0.0
+    left = _AUTH_LOCK - (time.time() - b["last"])
+    if left <= 0:
+        _fail_cache["peers"].pop(_auth_key(ip), None)
+        _save_fail()
+        return 0.0
+    return left
+
+
+def auth_fail(ip):
+    note_fail(_auth_key(ip))
+
+
+def auth_ok(ip):
+    note_ok(_auth_key(ip))
+
+
 # ----------------------------------------------------------------- 对端库
 def _peers_path():
     return _p("peers.json")

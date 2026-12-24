@@ -466,9 +466,22 @@ class DeskServer:
                 if not r:
                     continue
                 conn, addr = ls.accept()
-                self._log("连入 %s:%d，开始握手" % addr)
                 import audit
+                import pairing
                 rmt = "%s:%d" % (addr[0], addr[1])
+                aleft = pairing.auth_locked(addr[0])
+                if aleft > 0:
+                    self._log("口令连续错 %d 次，%s 还要 %d 秒才能再连"
+                              % (pairing._AUTH_MAX, addr[0], int(aleft)))
+                    audit.record("auth.locked", remote=rmt,
+                                 detail="口令在线猜节流")
+                    self.stats["denied"] += 1
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
+                self._log("连入 %s:%d，开始握手" % addr)
                 t_start = time.time()
                 audit.record("session.start", remote=rmt)
                 try:
@@ -628,7 +641,13 @@ class DeskServer:
                 self._apply(plain)
 
     def _session(self, conn, addr, stop):
-        kc, ks, pending = server_handshake(conn, self.psk)
+        import pairing
+        try:
+            kc, ks, pending = server_handshake(conn, self.psk)
+        except LinkError:
+            pairing.auth_fail(addr[0])     # 口令错 / 半路断开，都算一次
+            raise
+        pairing.auth_ok(addr[0])
         self._log("握手完成，会话密钥已协商（SRC 盐 + 口令混合 + 双向密钥）")
         sd = self._pair(conn, kc, ks, pending)
         kc, ks = self._rekey_srv(conn, kc, ks, sd)
