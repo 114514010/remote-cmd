@@ -39,10 +39,34 @@ MAX_PAYLOAD = 200 * 1024        # 单条 MQTT 消息上限，超了拆包（帧�
 
 
 def room_of(psk, label=""):
-    """由口令派生命名空间。topic 里出现的是这个，不是口令本身。"""
+    """由口令派生命名空间。topic 里出现的是这个，不是口令本身。
+
+    取 16 字节（128 bit）不是 8 字节。room 会出现在 rc/<room>/knock 这个
+    topic 上，而任何能 subscribe 的人都能看到它——也就是说 room 是公开的。
+    8 字节等于把 HMAC(口令) 的前 64 bit 贴出去，弱口令在离线字典下可以直接
+    拿它当 oracle 逐条比。128 bit 让这条路不可行，代价只是 topic 长 16 个字符。
+    """
     d = hmac.new(psk.encode("utf-8"), b"rc4-mqtt-room" + label.encode(),
                  hashlib.sha256).digest()
-    return d[:8].hex()
+    return d[:16].hex()
+
+
+KNOCK_SKEW = 120          # 敲门时间戳允许的偏差（秒）
+KNOCK_REUSE = 300         # 同一个 sid 多久之内不许重复敲门
+KNOCK_BAD_MAX = 60        # 一个窗口内最多容忍多少条坏敲门
+KNOCK_BAD_WINDOW = 60.0
+
+
+def knock_mac(psk, sid, ts):
+    """敲门凭证：证明敲门的人知道口令，而不是只知道 topic 名。
+
+    没有它，任何人 subscribe 一下 rc/+/knock 就能拿到 room，然后每条假敲门
+    都逼被控端去 broker 新开一条 TLS 连接。实测 21 条假敲门 = 21 条新连接，
+    而且全在 accept 循环里串行做——合法控制端在这段时间连门都敲不进来。
+    带的是 HMAC 不是口令本身，broker 上看到的只是 32 字节十六进制。
+    """
+    body = b"rc4-knock|" + sid.encode("utf-8", "replace") + b"|" + str(int(ts)).encode()
+    return hmac.new(psk.encode("utf-8"), body, hashlib.sha256).hexdigest()
 
 
 class MqttPipe:
@@ -157,24 +181,80 @@ class MqttListener:
     收到就为这个 sid 建一条 Pipe，把它当 accept() 出来的连接交回去。
     """
 
-    def __init__(self, mqtt, room, verbose=True, broker_cfg=None):
-        """broker_cfg=(host, port, tls, user, pwd)：每条管道要新开一条连接。
+    def __init__(self, mqtt, room, verbose=True, broker_cfg=None, psk=None):
+        """broker_cfg=(host, port, tls, user, pwd, pin, ca)：每条管道新开一条连接。
 
         为什么必须新开：mqtt_min 的 MQTT 对象是单 socket 单读者。同一个对象
         上如果有两个线程各自 poll，PUBLISH 会被随机一方吃掉——敲门线程
         抢走握手包、管道线程抢走敲门，两边都超时。所以监听一条连接，
         每条管道一条自己的连接。
+
+        psk：敲门凭证的密钥。不给就不校验（只用于测试），生产必须给。
         """
         self.m = mqtt
         self.room = room
         self.verbose = verbose
         self.broker_cfg = broker_cfg
+        self.psk = psk
+        self._seen = {}          # sid -> 首次敲门时间
+        self._bad = 0            # 当前窗口内的坏敲门数
+        self._bad_t0 = time.time()
         self.knock_topic = "rc/%s/knock" % room
         self.m.subscribe(self.knock_topic, 1)
 
     def _log(self, *a):
         if self.verbose:
             print("[mqtt-listen]", *a, flush=True)
+
+    def _bad_knock(self, why):
+        """坏敲门。限速只针对「知道 topic 但敲门不对」的那一类——
+        口令持有者不会走到这里，所以不会误伤正常用户。"""
+        now = time.time()
+        if now - self._bad_t0 > KNOCK_BAD_WINDOW:
+            self._bad, self._bad_t0 = 0, now
+        self._bad += 1
+        if self._bad > KNOCK_BAD_MAX:
+            time.sleep(0.5)          # 让出 CPU，别跟着空转
+            self._bad, self._bad_t0 = 0, time.time()
+        if self.verbose and self._bad <= 3:
+            self._log("敲门被拒：%s" % why)
+        return None
+
+    def _check_knock(self, payload):
+        """验一条敲门。通过返回 sid，不通过返回 None。
+
+        顺序是有意的：先做零成本的格式检查，再把最贵的 HMAC 放最后。
+        口令不对的人在这里被挡掉，一条 broker 连接都不会建。
+        """
+        try:
+            j = json.loads(payload.decode("utf-8"))
+            sid = j["sid"]
+        except Exception:
+            return self._bad_knock("不是合法 JSON 或缺 sid")
+        if not isinstance(sid, str) or not (4 <= len(sid) <= 32):
+            return self._bad_knock("sid 长度不对")
+        if not any(ch in "0123456789abcdef" for ch in sid) or len(set(sid)) < 4:
+            return self._bad_knock("sid 不像随机串")
+        if self.psk is None:
+            return sid                      # 只在测试里会走到
+        try:
+            ts = int(j["t"])
+            mac = str(j["h"])
+        except Exception:
+            return self._bad_knock("缺时间戳或凭证")
+        now = time.time()
+        if abs(now - ts) > KNOCK_SKEW:
+            return self._bad_knock("时间戳超窗（%+.0fs）" % (now - ts))
+        want = knock_mac(self.psk, sid, ts)
+        if not hmac.compare_digest(mac, want):
+            return self._bad_knock("凭证不符")
+        # 到点回收，别让这张表无限长
+        for k in [k for k, v in self._seen.items() if now - v > KNOCK_REUSE]:
+            del self._seen[k]
+        if sid in self._seen:
+            return self._bad_knock("同一 sid 在 %d 秒内重复敲门" % KNOCK_REUSE)
+        self._seen[sid] = now
+        return sid
 
     def accept(self, timeout=None):
         """等一个敲门，返回 (pipe, ('mqtt', sid))。"""
@@ -186,11 +266,8 @@ class MqttListener:
             if not msg:
                 continue
             _t, payload = msg
-            try:
-                sid = json.loads(payload.decode("utf-8"))["sid"]
-            except Exception:
-                continue
-            if not isinstance(sid, str) or not (4 <= len(sid) <= 32):
+            sid = self._check_knock(payload)
+            if sid is None:
                 continue
             self._log("控制端敲门 sid=%s，建管道" % sid)
             pm = self.m
@@ -223,10 +300,11 @@ class MqttListener:
 class MqttConnector:
     """控制端用：敲门，然后拿到一条 Pipe。"""
 
-    def __init__(self, mqtt, room, verbose=False):
+    def __init__(self, mqtt, room, verbose=False, psk=None):
         self.m = mqtt
         self.room = room
         self.verbose = verbose
+        self.psk = psk
 
     def connect(self, timeout=15):
         sid = os.urandom(8).hex()
@@ -236,7 +314,12 @@ class MqttConnector:
         sub_topic = "rc/%s/s2c/%s" % (self.room, sid)
         pub_topic = "rc/%s/c2s/%s" % (self.room, sid)
         self.m.subscribe(sub_topic, 1)
-        self.m.publish(knock, json.dumps({"sid": sid}), 1)
+        body = {"sid": sid}
+        if self.psk:
+            ts = int(time.time())
+            body["t"] = ts
+            body["h"] = knock_mac(self.psk, sid, ts)
+        self.m.publish(knock, json.dumps(body), 1)
         if self.verbose:
             print("[mqtt-conn] 敲门 sid=%s topic=%s" % (sid, sub_topic), flush=True)
         # 等服务端回一条空的 ready 再交管。这一条之前不能用 MqttPipe 收，

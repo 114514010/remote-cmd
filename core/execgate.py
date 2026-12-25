@@ -92,7 +92,11 @@ DEFAULT_ALLOW = r"""# remote-cmd strict 档白名单
 """
 
 # strict 档一律拒绝的 shell 元字符：管道、重定向、命令串联、命令替换
-_META = re.compile(r"[>|;&`]|\$\(")
+# 换行、回车、NUL 也算元字符：run_local 是 shell=True，换行就是分号。
+# 白名单用 ^\s*ls(\s|$) 匹配，\n 属于 \s，'ls\nrm -rf /' 会被判成
+# 「白名单放行：^\s*ls」，然后 shell 老老实实执行第二行。这不是理论问题，
+# 实测三条都能穿过去。控制字符一并不许出现。
+_META = re.compile(r"[>|;&`\n\r\x00]|\$\(")
 
 
 _cache = {"path": None, "mtime": None, "patterns": []}

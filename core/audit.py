@@ -25,6 +25,7 @@ import pairing
 
 PATH = os.path.join(pairing.cfg_dir(), "audit.log")
 KEY_PATH = os.path.join(pairing.cfg_dir(), "audit.key")
+HEAD_PATH = os.path.join(pairing.cfg_dir(), "audit.head")
 
 _KEY = {"k": None, "mtime": None}
 
@@ -98,8 +99,39 @@ def record(event, peer="", remote="", **extra):
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
-        pass
+        return rec
+    if k and "mac" in rec:
+        _write_head(rec["mac"])
     return rec
+
+
+def _write_head(mac):
+    """把链的末尾锚点写出去。
+
+    光有链内 HMAC 挡不住「把最后 N 条抹掉」——最后一条没有外部锚点，
+    删掉之后剩下的部分自己验自己，永远通过。而取证时最想抹的恰恰是最后
+    那几条（刚做完的操作）。这个文件记「一共有多少条、最后一条的 mac」，
+    verify() 先比这两个数。
+    """
+    try:
+        n = 0
+        if os.path.exists(PATH):
+            with open(PATH, "rb") as f:
+                n = sum(1 for ln in f if ln.strip())
+        fd = os.open(HEAD_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"n": n, "mac": mac}, f)
+    except OSError:
+        pass
+
+
+def _read_head():
+    try:
+        with open(HEAD_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        return int(d["n"]), str(d["mac"])
+    except Exception:
+        return None, None
 
 
 def verify():
@@ -136,6 +168,16 @@ def verify():
             prev = got
             started = True
             n += 1
+    hn, hmac_ = _read_head()
+    if hn is None:
+        return n, None             # 旧版本还没有锚点文件，只能验到这儿
+    if n < hn:
+        return n, ("尾部被截断：链里只剩 %d 条，锚点记的是 %d 条"
+                   "（末尾 %d 条被删掉了）" % (n, hn, hn - n))
+    if n > hn:
+        return n, "条数比锚点多（%d > %d）：锚点文件被改过或被回滚" % (n, hn)
+    if prev != hmac_:
+        return n, "末条 mac 与锚点不符：最后一条被替换过"
     return n, None
 
 

@@ -519,9 +519,12 @@ class DeskServer:
             self.backend = "XGetImage"
         else:
             raise LinkError("没有抓屏后端：这一端请用 screen= 注入本平台后端")
-        self.inp = self._inp_in or (x11input.X11Input(self.display) if x11input else None)
-        if self.inp is None:
-            raise LinkError("没有可用的输入注入后端")
+        if self._inp_in is not None:
+            self.inp = self._inp_in
+        else:
+            self.inp = x11input.X11Input(self.display) if x11input else None
+            if self.inp is None:
+                raise LinkError("没有可用的输入注入后端（无头环境请注入 inp=）")
         ls = None
         if self.mqtt:
             import mqttlink
@@ -539,7 +542,7 @@ class DeskServer:
             room = mqttlink.room_of(self.psk, "desktop")
             self._listener = mqttlink.MqttListener(
                 m, room, verbose=self.verbose,
-                broker_cfg=(host, mport, tls, user, pwd, pin, ca))
+                broker_cfg=(host, mport, tls, user, pwd, pin, ca), psk=self.psk)
             self._log("走 MQTT 隧道：broker=%s:%d tls=%s room=%s  %dx%d  fps=%.1f 抓屏=%s"
                       % (host, mport, tls, room, self.screen.width,
                          self.screen.height, self.fps, self.backend))
@@ -946,7 +949,7 @@ class DeskClient:
             m = mqttlink.make_mqtt(host, port, use_tls=tls, user=user, pwd=pwd,
                                    timeout=self.timeout, pin=pin, ca_file=ca)
             room = mqttlink.room_of(self.psk, "desktop")
-            s = mqttlink.MqttConnector(m, room).connect(timeout=self.timeout)
+            s = mqttlink.MqttConnector(m, room, psk=self.psk).connect(timeout=self.timeout)
             self._mqtt_client = m
         else:
             s = socket.create_connection((self.host, self.port), timeout=self.timeout)
@@ -1165,6 +1168,73 @@ class DeskClient:
 
 
 # ------------------------------------------------------------- 自检
+class NullScreen:
+    """不抓屏的抓屏后端：只回一帧纯色图。
+
+    给自检和无头环境用。v5.6 把「必须有抓屏后端」变成硬检查之后，
+    selftest 在没有 X 的机器上第一步就抛异常——自检从来没在 CI 里跑起来过，
+    等于少了一道闸。这个后端让「协议 / 加密 / 帧流 / 输入 / 执行」这一整套
+    可以在任何机器上验，只有「真的抓到桌面」那一项验不了。
+    """
+    name = "null"
+
+    def __init__(self, w=640, h=480, tile=64):
+        self.width = w
+        self.height = h
+        self.tile = tile
+        self.prev = None
+
+    def _raw(self):
+        return bytes([40, 44, 52]) * (self.width * self.height)
+
+    def frame(self, quality="light"):
+        # 和 X11Screen 一样返回编码后的帧字节，不是 (w,h,rgb) 三元组——
+        # 调用方直接 b"\x02" + pkt 塞进加密层。
+        pkt = framed.encode_frame(self.width, self.height, self.tile,
+                                  self._raw(), self.prev, quality)
+        self.prev = bytearray(self._raw())
+        return pkt
+
+    def frame_damage(self, quality="light"):
+        return self.frame(quality)
+
+    def close(self):
+        pass
+
+
+class NullInput:
+    """不注入的输入后端。和 NullScreen 配对，供自检和无头环境使用。
+
+    它把收到的输入事件记下来（selftest 要断言「事件真的到了」），但不碰
+    任何真实光标。事件计数在 `events` 里。
+    """
+    name = "null-inp"
+
+    def __init__(self):
+        self.events = []
+
+    def move(self, x, y):
+        self.events.append(("move", x, y))
+
+    def button(self, btn, down):
+        self.events.append(("button", btn, down))
+
+    def click(self, btn=1):
+        self.events.append(("click", btn))
+
+    def scroll(self, dy):
+        self.events.append(("scroll", dy))
+
+    def key(self, name, down=True):
+        self.events.append(("key", name, down))
+
+    def key_sym(self, keysym, down=True):
+        self.events.append(("key_sym", keysym, down))
+
+    def close(self):
+        pass
+
+
 def selftest(port=7911, seconds=6.0):
     import secrets
     import threading
@@ -1174,7 +1244,13 @@ def selftest(port=7911, seconds=6.0):
     import seal as _sm
 
     stop = threading.Event()
-    srv = DeskServer(psk, port=port, fps=8.0, pair_ttl=2.0)
+    import os as _os
+    headless = not _os.environ.get("DISPLAY")
+    srv = DeskServer(psk, port=port, fps=8.0, pair_ttl=2.0,
+                     screen=NullScreen() if headless else None,
+                     inp=NullInput() if headless else None)
+    if headless:
+        print("[自检] 没有 DISPLAY，用内置 null 抓屏后端（只验协议，不验真实抓屏）")
     th = threading.Thread(target=srv.serve_forever, args=(stop,), daemon=True)
     th.start()
     time.sleep(0.8)
@@ -1210,10 +1286,17 @@ def selftest(port=7911, seconds=6.0):
         bad.close()
 
     # 注入：移动 + 点击 + 键盘
-    probe = x11input.X11Input()
-    cli.move(321, 234)
-    time.sleep(0.35)
-    print("[注入] move(321,234) → 服务端光标 %s" % (probe.pos(),))
+    if headless:
+        cli.move(321, 234)
+        time.sleep(0.35)
+        got = [e for e in srv.inp.events if e[0] == "move"]
+        print("[注入] move(321,234) → 服务端收到 %r（null 后端只验事件到达）"
+              % (got[-1] if got else None,))
+    else:
+        probe = x11input.X11Input()
+        cli.move(321, 234)
+        time.sleep(0.35)
+        print("[注入] move(321,234) → 服务端光标 %s" % (probe.pos(),))
 
     frames = []
     ok_frames = 0
@@ -1231,12 +1314,17 @@ def selftest(port=7911, seconds=6.0):
         w, h, rgb = last
         n = framed.write_png("/tmp/rdlink-last.png", w, h, rgb)
         print("[帧流] 最后一帧 %dx%d → /tmp/rdlink-last.png (%d 字节)" % (w, h, n))
-        # 画面内容校验：和本地直抓比较
-        s2 = x11screen.X11Screen()
-        raw = s2.grab()
-        s2.close()
-        diff = sum(1 for i in range(0, len(raw), 4099) if raw[i] != rgb[i])
-        print("[帧流] 与本地直抓抽样比对：%d 个采样点不一致（0 = 画面一致）" % diff)
+        if headless:
+            expect = NullScreen()._raw()[:len(rgb)]
+            diff = sum(1 for i in range(0, len(rgb), 4099) if rgb[i] != expect[i])
+            print("[帧流] 与 null 后端底色比对：%d 个采样点不一致（0 = 帧内容正确）" % diff)
+        else:
+            # 画面内容校验：和本地直抓比较
+            s2 = x11screen.X11Screen()
+            raw = s2.grab()
+            s2.close()
+            diff = sum(1 for i in range(0, len(raw), 4099) if raw[i] != rgb[i])
+            print("[帧流] 与本地直抓抽样比对：%d 个采样点不一致（0 = 画面一致）" % diff)
     cli.close()
     time.sleep(0.3)
 
@@ -1337,7 +1425,7 @@ def serve(a):
 
     mqtt_cfg = None
     if getattr(a, "broker", ""):
-        mpw = a.mqtt_pass
+        mpw = a.mqtt_pass or os.environ.get("RC_MQTT_PASS", "")
         if getattr(a, "mqtt_pass_file", ""):
             with open(a.mqtt_pass_file, encoding="utf-8") as f:
                 mpw = f.read().strip()
@@ -1448,6 +1536,11 @@ def main():
     s3.add_argument("--port", type=int, default=7911)
     s3.add_argument("--seconds", type=float, default=6.0)
     a = ap.parse_args()
+    # --token 早就不许走 argv 了，broker 密码凭什么可以？同一个程序两套标准
+    # 说不过去。密码落在 /proc/<pid>/cmdline 里，同机任意用户 ps 就能读。
+    if getattr(a, "mqtt_pass", ""):
+        ap.error("--mqtt-pass 不接受命令行密码（会进 ps，同机谁都能看）。"
+                 "用 --mqtt-pass-file <文件> 或环境变量 RC_MQTT_PASS")
     # 先自保再干活：密钥从这一刻起就在堆里了
     if not getattr(a, "no_harden", False):
         try:
@@ -1455,6 +1548,16 @@ def main():
             harden.apply(verbose=True)
         except Exception as e:
             print("[harden] 跳过：%r" % (e,), file=sys.stderr)
+    else:
+        # 关掉加固必须在审计里留一行。不然事后拿到日志，看不出「当时是有
+        # 加固的」还是「当时被人用 --no-harden 起了个裸的」，这两种情况在
+        # 事后追责里完全是两回事。
+        print("[harden] 已按 --no-harden 关闭进程自保", file=sys.stderr)
+        try:
+            import audit
+            audit.record("harden.state", detail="off（--no-harden）")
+        except Exception:
+            pass
 
     if a.mode in ("serve", "client"):     # selftest 自己造口令，不该要 --token
         a.token = _resolve_token(a, ap)
@@ -1463,7 +1566,7 @@ def main():
     elif a.mode == "client":
         cmq = None
         if getattr(a, "broker", ""):
-            mpw = a.mqtt_pass
+            mpw = a.mqtt_pass or os.environ.get("RC_MQTT_PASS", "")
             if getattr(a, "mqtt_pass_file", ""):
                 with open(a.mqtt_pass_file, encoding="utf-8") as f:
                     mpw = f.read().strip()
