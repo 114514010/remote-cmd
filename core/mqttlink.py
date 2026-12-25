@@ -34,6 +34,14 @@ import time
 import mqtt_min
 
 
+class MqttLinkError(RuntimeError):
+    """mqttlink 自己的错误类型。
+
+    不 import rdlink 的 LinkError：rdlink 反过来 import mqttlink，会成环。
+    rdlink 那边捕获时按 RuntimeError 处理（LinkError 也是它的子类）。
+    """
+
+
 DEFAULT_KEEPALIVE = 60
 MAX_PAYLOAD = 200 * 1024        # 单条 MQTT 消息上限，超了拆包（帧最大 64KB，够用）
 
@@ -189,8 +197,13 @@ class MqttListener:
         抢走握手包、管道线程抢走敲门，两边都超时。所以监听一条连接，
         每条管道一条自己的连接。
 
-        psk：敲门凭证的密钥。不给就不校验（只用于测试），生产必须给。
+        psk：敲门凭证的密钥，必填。psk=None 直接报错——这个口子以前是
+        「不给就不校验」，等于任何人在 broker 上都能敲开你的门，而且一声
+        不响。要跑无认证的测试请显式传一个哨兵口令（比如 "test-only"）。
         """
+        if psk is None:
+            raise MqttLinkError("MqttListener 需要 psk：敲门凭证靠它验，"
+                                "psk=None 等于不设防")
         self.m = mqtt
         self.room = room
         self.verbose = verbose
@@ -236,7 +249,11 @@ class MqttListener:
         if not any(ch in "0123456789abcdef" for ch in sid) or len(set(sid)) < 4:
             return self._bad_knock("sid 不像随机串")
         if self.psk is None:
-            return sid                      # 只在测试里会走到
+            # 默认不安全的口子不能留。psk=None 意味着「不校验敲门」，
+            # 任何新入口（脚本、别的平台前端）忘了传就裸奔，而且一声不响。
+            # 要跑无认证的测试，显式传一个哨兵口令，别用 None 表达这个意思。
+            raise MqttLinkError("MqttListener 需要 psk：敲门凭证靠它验，"
+                                "psk=None 等于不设防")
         try:
             ts = int(j["t"])
             mac = str(j["h"])

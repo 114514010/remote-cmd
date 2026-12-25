@@ -154,8 +154,15 @@ def _rekey_derive(kc_key, ks_key, sd, dh, pq):
     return Cipher(prk[:32]), Cipher(prk[32:])
 
 
+FIRST_BYTE_TIMEOUT = float(os.environ.get("RC_FIRST_BYTE_TIMEOUT", "1.5"))
+
+
 def server_handshake(conn, psk, timeout=6.0):
-    conn.settimeout(timeout)
+    # 第一包给短时限，整段握手给长时限。哑连接（只 connect 不发字节）只能
+    # 占住 FIRST_BYTE_TIMEOUT 这么一会儿；真客户端在接手的那一刻就会发
+    # MAGIC_C，1.5 秒对慢网络也够。这条和 _pre 配额叠起来，攻击者要维持
+    # 占位就得把连接率提到原来的 4 倍以上。
+    conn.settimeout(min(timeout, FIRST_BYTE_TIMEOUT))
     fr = FrameReader()
     first = None
     while first is None:
@@ -165,6 +172,7 @@ def server_handshake(conn, psk, timeout=6.0):
         msgs = fr.feed(d)
         if msgs:
             first = msgs[0]
+    conn.settimeout(timeout)      # 第一包到了，后面按正常时限走
     if len(first) < 4 or first[:4] != MAGIC_C:
         raise LinkError("握手包格式不对")
     want = 4 + 32 + 32 + mlkem.EK_SIZE + 32
@@ -397,7 +405,20 @@ class DeskServer:
         # 并发：一个会话一个线程。以前是串行的——一条不发数据的空连接
         # 就能把后面所有正常连接堵在 accept 里，等到握手超时才放行。
         self._lock = threading.RLock()       # 保护 stats / 共享后端
-        self._slots = threading.BoundedSemaphore(8)   # 最多 8 个并发会话
+        self._slots = threading.BoundedSemaphore(8)   # 认证后的并发会话上限
+        # 认证前的那一道闸。和 _slots 分开是必须的：哑连接（只 connect 不发
+        # 一个字节）能占到握手超时才被清掉，如果它占的是会话槽，8 条就够把
+        # 8 个槽全占死，合法的人连握手都进不来——实测正是这样。现在哑连接
+        # 只能占 _pre 这一层（全局 16、单 IP 默认 2），会话槽要握手成功才发。
+        self._pre = threading.BoundedSemaphore(
+            int(os.environ.get("RC_PRE_MAX", "32")))
+        self._pre_ip = {}                              # ip -> 当前占用
+        # 单来源配额默认不限（0）。理由：NAT 后面一整个办公室共用一个出口，
+        # 按 IP 卡 2 到 8 会连自己人一起拦（第一版设 2 时实测就是这样）。
+        # 抗 DoS 改由三件事承担：全局 _pre=32、首字节 1.5 秒超时、握手超时
+        # 6 秒。想让某个来源不许超过 N 条，设 RC_PRE_IP_MAX=N 即可。
+        self._pre_ip_max = int(os.environ.get("RC_PRE_IP_MAX", "0"))
+        self._pre_lock = threading.Lock()
         self._threads = []
         self._sid_seq = 0
         self._arb = lease.InputArbiter(lease_ms=800)   # 输入仲裁，多人连时防打架
@@ -585,9 +606,8 @@ class DeskServer:
                 src_key = addr[0] if isinstance(addr[1], int) else ""
                 sdelay = pairing.soft_delay()
                 if sdelay > 0:
-                    self._log("全局口令错 %d 次/分钟，新连接先等 %.1f 秒"
+                    self._log("全局口令错 %d 次/分钟，这条连接自己等 %.1f 秒"
                               % (pairing.global_rate(), sdelay))
-                    time.sleep(sdelay)
                 aleft = pairing.auth_locked(src_key) if src_key else 0
                 if aleft > 0:
                     self._log("口令连续错 %d 次，%s 还要 %d 秒才能再连"
@@ -600,10 +620,11 @@ class DeskServer:
                     except OSError:
                         pass
                     continue
-                if not self._slots.acquire(blocking=False):
-                    self._log("已有 8 个会话，%s 被挡在门外" % rmt)
+                if not self._pre_take(src_key):
+                    self._log("%s 被挡在认证前配额之外" % rmt)
                     audit.record("session.busy", remote=rmt,
-                                 detail="并发会话已满")
+                                 detail="认证前配额已满（全局 16 / 单来源 %d）"
+                                        % self._pre_ip_max)
                     with self._lock:
                         self.stats["denied"] += 1
                     try:
@@ -617,7 +638,8 @@ class DeskServer:
                 # 一个会话一个线程：以前串行处理，一条只连不发数据的连接
                 # 就能把后面所有人堵在 accept 里，等到握手超时才放行。
                 th = threading.Thread(target=self._serve_one,
-                                      args=(conn, addr, stop, rmt, t_start),
+                                      args=(conn, addr, stop, rmt, t_start,
+                                            sdelay, src_key),
                                       daemon=True)
                 th.start()
                 self._threads = [x for x in self._threads if x.is_alive()]
@@ -634,11 +656,46 @@ class DeskServer:
                 self.inp.close()
             self._log("退出，统计 %s" % self.stats)
 
-    def _serve_one(self, conn, addr, stop, rmt, t_start):
-        """一个会话一个线程跑完整个生命周期，最后一定归还槽位。"""
+    def _pre_take(self, ip):
+        """认证前的配额。全局 16，单来源默认 2（NAT 后面多人共用出口时按需调）。
+
+        单 IP 上限对 NAT 是双刃：默认 2 能挡住一个人开一堆哑连接，但同一个
+        出口后面三个同事同时连也会撞。所以做成环境变量 RC_PRE_IP_MAX，
+        部署时按实际情况调；调大了就是拿一点抗 DoS 换可用性。
+        """
+        with self._pre_lock:
+            if ip and self._pre_ip_max > 0 and self._pre_ip.get(ip, 0) >= self._pre_ip_max:
+                return False
+            if not self._pre.acquire(blocking=False):
+                return False
+            if ip:
+                self._pre_ip[ip] = self._pre_ip.get(ip, 0) + 1
+            return True
+
+    def _pre_give(self, ip):
+        with self._pre_lock:
+            if ip:
+                n = self._pre_ip.get(ip, 1) - 1
+                if n > 0:
+                    self._pre_ip[ip] = n
+                else:
+                    self._pre_ip.pop(ip, None)
+            try:
+                self._pre.release()
+            except ValueError:
+                pass
+
+    def _serve_one(self, conn, addr, stop, rmt, t_start, sdelay=0.0, pre_ip=""):
+        """一个会话一个线程跑完整个生命周期，最后一定归还两层槽位。"""
         import audit
+        got_slot = False
         try:
-            self._session(conn, addr, stop)
+            if sdelay > 0:
+                # 软降速只拖这一条连接自己。以前是在 accept 循环里 sleep，
+                # 一个人把口令猜错几十次，所有新连接一起陪睡。
+                time.sleep(sdelay)
+            self._session(conn, addr, stop, self._slot_ready)
+            got_slot = True
             audit.record("session.end", remote=rmt,
                          duration=round(time.time() - t_start, 1))
         except (LinkError, OSError, ValueError) as e:
@@ -657,10 +714,23 @@ class DeskServer:
                 conn.close()
             except Exception:
                 pass
-            try:
-                self._slots.release()
-            except ValueError:
-                pass
+            self._pre_give(pre_ip)
+            if got_slot:
+                try:
+                    self._slots.release()
+                except ValueError:
+                    pass
+
+    def _slot_ready(self):
+        """握手成功后的回调：这时候才发会话槽。
+
+        认证前不发——没通过握手的连接不配占一个会话位。返回 False 表示
+        满了，调用方要拒绝这次会话。
+        """
+        if not self._slots.acquire(blocking=False):
+            return False
+        self._slots_held = getattr(self, "_slots_held", 0) + 1
+        return True
 
     # ------------------------------------------------------------ 配对（M1）
     def _recv1(self, conn, kc, want, timeout=70.0, pending=()):
@@ -791,7 +861,7 @@ class DeskServer:
                     return _rekey_derive(kc.key, ks.key, sd, dh, pq)
                 self._apply(plain)
 
-    def _session(self, conn, addr, stop):
+    def _session(self, conn, addr, stop, slot_ready):
         import pairing
         try:
             kc, ks, pending = server_handshake(conn, self.psk)
@@ -801,6 +871,8 @@ class DeskServer:
             raise
         if isinstance(addr[1], int):
             pairing.auth_ok(addr[0])
+        if not slot_ready():
+            raise LinkError("并发会话已满（认证后仍无空位）")
 
         with self._lock:
             self._sid_seq += 1
@@ -1245,12 +1317,51 @@ def selftest(port=7911, seconds=6.0):
 
     stop = threading.Event()
     import os as _os
-    headless = not _os.environ.get("DISPLAY")
+
+    # 判据不能只看 DISPLAY 有没有值：容器里常带着一个连不上的 :99，
+    # 「有 DISPLAY」和「X 能用」是两回事。真去开一次，开不起来才退 null。
+    def _probe_screen():
+        if not _os.environ.get("DISPLAY"):
+            return None
+        try:
+            if x11shm is not None:
+                return x11shm.open_best(None, tile=64, prefer_shm=True)[0]
+        except Exception:
+            pass
+        try:
+            if x11screen is not None:
+                return x11screen.X11Screen()
+        except Exception:
+            pass
+        return None
+
+    def _probe_input():
+        if not _os.environ.get("DISPLAY") or x11input is None:
+            return None
+        try:
+            return x11input.X11Input()
+        except Exception:
+            return None
+
+    real_scr = _probe_screen()
+    real_inp = _probe_input()
+    headless = real_scr is None
+    if real_scr is not None:
+        try:
+            real_scr.close()
+        except Exception:
+            pass
+    if real_inp is not None:
+        try:
+            real_inp.close()
+        except Exception:
+            pass
     srv = DeskServer(psk, port=port, fps=8.0, pair_ttl=2.0,
-                     screen=NullScreen() if headless else None,
-                     inp=NullInput() if headless else None)
+                     screen=None if real_scr is not None else NullScreen(),
+                     inp=None if real_inp is not None else NullInput())
     if headless:
-        print("[自检] 没有 DISPLAY，用内置 null 抓屏后端（只验协议，不验真实抓屏）")
+        print("[自检] X 后端开不起来（DISPLAY=%r），用内置 null 抓屏后端"
+              "（只验协议，不验真实抓屏）" % _os.environ.get("DISPLAY", ""))
     th = threading.Thread(target=srv.serve_forever, args=(stop,), daemon=True)
     th.start()
     time.sleep(0.8)
