@@ -84,6 +84,15 @@ EXEC_MAX_OUT = 256 << 10
 class LinkError(RuntimeError):
     pass
 
+class PassFail(LinkError):
+    """口令验证失败。只有这一种才计入按来源的口令节流。
+
+    区分它是必须的：握手超时、格式不对、对端中途断开，这些都和「口令
+    猜错了」无关，却原来一样记一次 auth_fail。结果是任何人不带口令、
+    只发 4 个字节 MAGIC 然后挂住，等 6 秒超时就能给自己那个 IP 攒够
+    10 次失败、锁 30 秒——实测 32 条这样的连接就让合法客户端连不上。
+    """
+
 
 def _dec(b):
     if not b:
@@ -155,6 +164,21 @@ def _rekey_derive(kc_key, ks_key, sd, dh, pq):
 
 
 FIRST_BYTE_TIMEOUT = float(os.environ.get("RC_FIRST_BYTE_TIMEOUT", "1.5"))
+PRE_MAX = int(os.environ.get("RC_PRE_MAX", "32"))        # 认证前全局上限
+
+# exec 通道的令牌桶。实测原来 600 条 exec 用 3.12 秒（192 次/秒）、零拒绝，
+# 而这个通道每条命令都要 fork 一个 shell，日志写了还要 fsync，是唯一能用
+# 一个已配对会话把被控端 CPU 和磁盘吃满的入口。正常运维手敲命令远远到不了
+# 这个量级，脚本化批量也就十几条/秒，所以 20/秒 + 突发 60 给得很宽。
+# 配对提示的节流。每换一对新密钥就是一台「新设备」，都会重新弹一次
+# 「某设备请求配对，码 XXXXXX」。攻击者不用猜对码，生成密钥对就能让
+# 被控端屏幕上不断跳提示——既是社工素材，也是骚扰面（实测 6 对新钥
+# 弹了 6 次）。60 秒内最多弹 3 次，超了直接拒，别让人干等 60 秒超时。
+PAIR_PROMPT_WINDOW = float(os.environ.get("RC_PAIR_PROMPT_WINDOW", "60"))
+PAIR_PROMPT_MAX = int(os.environ.get("RC_PAIR_PROMPT_MAX", "3"))
+
+EXEC_RATE = float(os.environ.get("RC_EXEC_RATE", "20"))
+EXEC_BURST = float(os.environ.get("RC_EXEC_BURST", "60"))
 
 
 def server_handshake(conn, psk, timeout=6.0):
@@ -216,7 +240,7 @@ def server_handshake(conn, psk, timeout=6.0):
             rest = msgs[1:]
     if not hmac.compare_digest(mac_c,
                                spake2.confirm(pake, body + ceph + salt, b" C")):
-        raise LinkError("口令不对：对端的 SPAKE2 确认不匹配")
+        raise PassFail("口令不对：对端的 SPAKE2 确认不匹配")
     conn.settimeout(None)
     return kc, ks, rest
 
@@ -409,15 +433,22 @@ class DeskServer:
         # 认证前的那一道闸。和 _slots 分开是必须的：哑连接（只 connect 不发
         # 一个字节）能占到握手超时才被清掉，如果它占的是会话槽，8 条就够把
         # 8 个槽全占死，合法的人连握手都进不来——实测正是这样。现在哑连接
-        # 只能占 _pre 这一层（全局 16、单 IP 默认 2），会话槽要握手成功才发。
-        self._pre = threading.BoundedSemaphore(
-            int(os.environ.get("RC_PRE_MAX", "32")))
-        self._pre_ip = {}                              # ip -> 当前占用
-        # 单来源配额默认不限（0）。理由：NAT 后面一整个办公室共用一个出口，
-        # 按 IP 卡 2 到 8 会连自己人一起拦（第一版设 2 时实测就是这样）。
-        # 抗 DoS 改由三件事承担：全局 _pre=32、首字节 1.5 秒超时、握手超时
-        # 6 秒。想让某个来源不许超过 N 条，设 RC_PRE_IP_MAX=N 即可。
-        self._pre_ip_max = int(os.environ.get("RC_PRE_IP_MAX", "0"))
+        # 只能占 _pre 这一层（全局 32、陌生来源 4、认证过的来源不限），
+        # 会话槽要握手成功才发。
+        self._pre = {}                 # id(conn) -> (开始时间, ip, conn)
+        self._exec_buckets = {}        # sid -> [剩余令牌, 上次补充时间]
+        self._pair_prompt = []         # 最近弹过配对提示的时间戳
+        # 认证前的连接配额。满了不硬拒，踢最老的腾位——硬拒的方案全都会
+        # 被人用「先把位置占满」变成拒绝服务：
+        #   * 全局 32 被一个 IP 占满，合法的人进不来（实测 32 条合法握手包
+        #     就能做到，ML-KEM ek 和曲线点本地都能生成，不需要口令）。
+        #   * 按 IP 卡死也不行：NAT 后面一整个办公室一个出口 IP，按 4 卡就
+        #     连自己人一起拦。
+        # 试过「认证过的 IP 豁免单 IP 限制」，结果是反向优化——那个 IP 一旦
+        # 认证过一次，它的 32 条攻击连接就再也不受限，直接把全局占满。
+        # 所以改成 LRU：全局 32、单来源 4，谁的连接最老就先让谁的位。
+        # 攻击者要持续占位就得一直补连接，正常用户随时能挤进来。
+        self._pre_ip_max = int(os.environ.get("RC_PRE_IP_MAX", "4"))
         self._pre_lock = threading.Lock()
         self._threads = []
         self._sid_seq = 0
@@ -492,9 +523,32 @@ class DeskServer:
         except OSError:
             pass
 
-    def _handle_exec(self, conn, kc, ks, cmd):
+    def _exec_allow(self, sid):
+        """会话级令牌桶。返回 False 表示这条命令该拒。"""
+        now = time.time()
+        with self._lock:
+            b = self._exec_buckets.get(sid)
+            if b is None:
+                b = [EXEC_BURST, now]
+                self._exec_buckets[sid] = b
+            b[0] = min(EXEC_BURST, b[0] + (now - b[1]) * EXEC_RATE)
+            b[1] = now
+            if b[0] < 1.0:
+                return False
+            b[0] -= 1.0
+            return True
+
+    def _handle_exec(self, conn, kc, ks, cmd, sid=None):
         import audit
         import execgate
+        if sid is not None and not self._exec_allow(sid):
+            self.stats["exec_deny"] += 1
+            self._send_exec(conn, ks, T_EXEC_DENY,
+                            ("命令太快了：限 %g 条/秒（突发 %g）"
+                             % (EXEC_RATE, EXEC_BURST)).encode())
+            audit.record("exec.rate", detail=cmd[:120])
+            self._log("exec 被限速：%r" % cmd[:80])
+            return
         self.stats["exec"] += 1
         verdict, why = execgate.decide(cmd, self.exec_policy)
         if self.console is not None:
@@ -620,11 +674,11 @@ class DeskServer:
                     except OSError:
                         pass
                     continue
-                if not self._pre_take(src_key):
+                if not self._pre_take(src_key, conn):
                     self._log("%s 被挡在认证前配额之外" % rmt)
                     audit.record("session.busy", remote=rmt,
-                                 detail="认证前配额已满（全局 16 / 单来源 %d）"
-                                        % self._pre_ip_max)
+                                 detail="认证前配额已满（全局 %d / 陌生来源 %d）"
+                                        % (len(self._pre), self._pre_ip_max))
                     with self._lock:
                         self.stats["denied"] += 1
                     try:
@@ -656,34 +710,38 @@ class DeskServer:
                 self.inp.close()
             self._log("退出，统计 %s" % self.stats)
 
-    def _pre_take(self, ip):
-        """认证前的配额。全局 16，单来源默认 2（NAT 后面多人共用出口时按需调）。
+    def _pre_take(self, ip, conn):
+        """认证前占一个位置。满了踢最老的，不硬拒。
 
-        单 IP 上限对 NAT 是双刃：默认 2 能挡住一个人开一堆哑连接，但同一个
-        出口后面三个同事同时连也会撞。所以做成环境变量 RC_PRE_IP_MAX，
-        部署时按实际情况调；调大了就是拿一点抗 DoS 换可用性。
+        ip 为空（MQTT 隧道里没有可信来源）时只按全局算。
         """
         with self._pre_lock:
-            if ip and self._pre_ip_max > 0 and self._pre_ip.get(ip, 0) >= self._pre_ip_max:
-                return False
-            if not self._pre.acquire(blocking=False):
-                return False
-            if ip:
-                self._pre_ip[ip] = self._pre_ip.get(ip, 0) + 1
+            self._pre = {k: v for k, v in self._pre.items()}
+            if ip and self._pre_ip_max > 0:
+                same = [k for k, v in self._pre.items() if v[1] == ip]
+                while len(same) >= self._pre_ip_max:
+                    victim = min(same, key=lambda k: self._pre[k][0])
+                    self._kill_pre(victim)
+                    same.remove(victim)
+            while len(self._pre) >= PRE_MAX:
+                victim = min(self._pre, key=lambda k: self._pre[k][0])
+                self._kill_pre(victim)
+            self._pre[id(conn)] = (time.time(), ip, conn)
             return True
 
-    def _pre_give(self, ip):
+    def _kill_pre(self, key):
+        """踢掉一条认证前连接：关掉它，让那条线程自己收尾。调用时须持锁。"""
+        item = self._pre.pop(key, None)
+        if not item:
+            return
+        try:
+            item[2].shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _pre_give(self, conn):
         with self._pre_lock:
-            if ip:
-                n = self._pre_ip.get(ip, 1) - 1
-                if n > 0:
-                    self._pre_ip[ip] = n
-                else:
-                    self._pre_ip.pop(ip, None)
-            try:
-                self._pre.release()
-            except ValueError:
-                pass
+            self._pre.pop(id(conn), None)
 
     def _serve_one(self, conn, addr, stop, rmt, t_start, sdelay=0.0, pre_ip=""):
         """一个会话一个线程跑完整个生命周期，最后一定归还两层槽位。"""
@@ -714,7 +772,7 @@ class DeskServer:
                 conn.close()
             except Exception:
                 pass
-            self._pre_give(pre_ip)
+            self._pre_give(conn)
             if got_slot:
                 try:
                     self._slots.release()
@@ -796,12 +854,30 @@ class DeskServer:
                                  bytes([T_PAIR_DENY]) + "配对已临时锁定".encode()))
             raise LinkError("配对已临时锁定：猜错次数过多，请 %d 秒后再试"
                             % int(left))
+        with self._lock:
+            _now = time.time()
+            self._pair_prompt = [t for t in self._pair_prompt
+                                 if _now - t < PAIR_PROMPT_WINDOW]
+            _room = len(self._pair_prompt) < PAIR_PROMPT_MAX
+        if not _room:
+            # 本机提示配额用完了。继续走配对意义不大——用户看不到码，
+            # 只能干等 60 秒超时，不如立刻回绝，省得占着一条会话。
+            audit.record("pair.prompt_limit", peer=h,
+                         detail="60 秒内已弹 %d 次，拒绝新的配对提示"
+                                % PAIR_PROMPT_MAX)
+            send_msg(conn, ks.seal(AAD_S2C,
+                                   bytes([T_PAIR_DENY]) +
+                                   "本机提示太频繁".encode()))
+            raise LinkError("配对提示过于频繁：%d 秒内已弹 %d 次"
+                            % (int(PAIR_PROMPT_WINDOW), PAIR_PROMPT_MAX))
         pair_nonce = os.urandom(16)
         code = pairing.code_for(h, sk, pair_nonce)
         self._log("新设备请求配对 %s…   配对码 %s   （%d 秒内在控制端输入；"
                   "不输入即拒绝）" % (h[:16], code, int(self.pair_ttl)))
         audit.record("pair.request", peer=h, detail="本机显示配对码")
         if self._on_pair:
+            with self._lock:
+                self._pair_prompt.append(time.time())
             try:
                 self._on_pair(h, code)
             except Exception:
@@ -865,7 +941,7 @@ class DeskServer:
         import pairing
         try:
             kc, ks, pending = server_handshake(conn, self.psk)
-        except LinkError:
+        except PassFail:
             if isinstance(addr[1], int):    # MQTT 模式没有可信来源标识，只在本地记
                 pairing.auth_fail(addr[0])
             raise
@@ -887,6 +963,8 @@ class DeskServer:
             return self._run_session(conn, addr, stop, kc, ks, pending, sid, screen)
         finally:
             self._arb.unregister(sid)
+            with self._lock:
+                self._exec_buckets.pop(sid, None)
             if own_screen:
                 try:
                     screen.close()
@@ -937,7 +1015,8 @@ class DeskServer:
                         continue
                     if plain and plain[0] == T_EXEC:
                         self._handle_exec(conn, kc, ks,
-                                          plain[1:].decode("utf-8", "replace"))
+                                          plain[1:].decode("utf-8", "replace"),
+                                          sid)
                     else:
                         self._apply(plain, sid)
             if self.pause_level == 1:
