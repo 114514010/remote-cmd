@@ -85,12 +85,19 @@ class LinkError(RuntimeError):
     pass
 
 class PassFail(LinkError):
-    """口令验证失败。只有这一种才计入按来源的口令节流。
+    """走到口令确认这一步之后才失败。只有这一种计入按来源的口令节流。
 
-    区分它是必须的：握手超时、格式不对、对端中途断开，这些都和「口令
-    猜错了」无关，却原来一样记一次 auth_fail。结果是任何人不带口令、
-    只发 4 个字节 MAGIC 然后挂住，等 6 秒超时就能给自己那个 IP 攒够
-    10 次失败、锁 30 秒——实测 32 条这样的连接就让合法客户端连不上。
+    界线画在「有没有进入确认阶段」，不是画在「服务器有没有亲自比出不对」：
+
+    * 进入确认阶段之前的失败（MAGIC 不对、长度不对、SPAKE2 份额非法、
+      ML-KEM 公钥非法）是免费噪声，谁都能制造，不能记账——否则发 4 个
+      字节挂住等超时就能把某个 IP 锁死（v5.9 实测有效）。
+    * 进入确认阶段之后的失败（等确认超时、对端在确认前断开、确认不匹配）
+      全部记账。**关键在这里**：一个按协议实现的爆破客户端猜错口令时，
+      它自己就能算出确认不匹配，然后直接挂电话——服务端根本收不到那个
+      错误的确认包，看到的是「对端在确认口令前断开」。v6.0 只认「确认
+      不匹配」，于是 14 次错误口令 0.32 秒跑完、节流桶一条没进、永不锁。
+      这是 v6.0 引入的回归，这一版修掉。
     """
 
 
@@ -170,12 +177,17 @@ PRE_MAX = int(os.environ.get("RC_PRE_MAX", "32"))        # 认证前全局上限
 # 而这个通道每条命令都要 fork 一个 shell，日志写了还要 fsync，是唯一能用
 # 一个已配对会话把被控端 CPU 和磁盘吃满的入口。正常运维手敲命令远远到不了
 # 这个量级，脚本化批量也就十几条/秒，所以 20/秒 + 突发 60 给得很宽。
-# 配对提示的节流。每换一对新密钥就是一台「新设备」，都会重新弹一次
-# 「某设备请求配对，码 XXXXXX」。攻击者不用猜对码，生成密钥对就能让
-# 被控端屏幕上不断跳提示——既是社工素材，也是骚扰面（实测 6 对新钥
-# 弹了 6 次）。60 秒内最多弹 3 次，超了直接拒，别让人干等 60 秒超时。
+# 配对提示的节流，按设备分桶。
+#
+# v6.0 用的是「全局 60 秒最多 3 次」，两个毛病：
+#   1. 计时只在 on_pair 存在时才累加，没配提示钩子就永远不耗尽——闸成了摆设。
+#   2. 不分是谁在请求。持口令的人连发 3 次，就让所有合法新设备在接下来
+#      60 秒内一律被拒（连交对码的也拒）。把「防刷屏」变成了「锁死配对」。
+# 现在：同一设备 60 秒最多 1 次，全局 60 秒最多 10 次。一个人刷不出全局
+# 配额，刷 10 次也会因为同一设备只有 1 次而被自己挡住。
 PAIR_PROMPT_WINDOW = float(os.environ.get("RC_PAIR_PROMPT_WINDOW", "60"))
-PAIR_PROMPT_MAX = int(os.environ.get("RC_PAIR_PROMPT_MAX", "3"))
+PAIR_PROMPT_PER_PEER = int(os.environ.get("RC_PAIR_PROMPT_PER_PEER", "1"))
+PAIR_PROMPT_MAX = int(os.environ.get("RC_PAIR_PROMPT_MAX", "10"))
 
 EXEC_RATE = float(os.environ.get("RC_EXEC_RATE", "20"))
 EXEC_BURST = float(os.environ.get("RC_EXEC_BURST", "60"))
@@ -229,11 +241,12 @@ def server_handshake(conn, psk, timeout=6.0):
     while mac_c is None:
         left = deadline - time.time()
         if left <= 0:
-            raise LinkError("等口令确认超时")
+            raise PassFail("等口令确认超时")
         conn.settimeout(left)
         d = conn.recv(65536)
         if not d:
-            raise LinkError("对端在确认口令前断开")
+            # 爆破客户端猜错就挂电话，走的就是这一条。必须记账。
+            raise PassFail("对端在确认口令前断开")
         msgs = fr.feed(d)
         if msgs:
             mac_c = msgs[0]
@@ -437,7 +450,7 @@ class DeskServer:
         # 会话槽要握手成功才发。
         self._pre = {}                 # id(conn) -> (开始时间, ip, conn)
         self._exec_buckets = {}        # sid -> [剩余令牌, 上次补充时间]
-        self._pair_prompt = []         # 最近弹过配对提示的时间戳
+        self._pair_prompt = {}         # peer 哈希 -> [弹窗时间戳...]
         # 认证前的连接配额。满了不硬拒，踢最老的腾位——硬拒的方案全都会
         # 被人用「先把位置占满」变成拒绝服务：
         #   * 全局 32 被一个 IP 占满，合法的人进不来（实测 32 条合法握手包
@@ -856,28 +869,35 @@ class DeskServer:
                             % int(left))
         with self._lock:
             _now = time.time()
-            self._pair_prompt = [t for t in self._pair_prompt
-                                 if _now - t < PAIR_PROMPT_WINDOW]
-            _room = len(self._pair_prompt) < PAIR_PROMPT_MAX
+            self._pair_prompt = {
+                k: [t for t in v if _now - t < PAIR_PROMPT_WINDOW]
+                for k, v in self._pair_prompt.items()}
+            self._pair_prompt = {k: v for k, v in self._pair_prompt.items() if v}
+            _total = sum(len(v) for v in self._pair_prompt.values())
+            _mine = len(self._pair_prompt.get(h, []))
+            _room = (_mine < PAIR_PROMPT_PER_PEER and
+                     _total < PAIR_PROMPT_MAX)
+            if _room:
+                self._pair_prompt.setdefault(h, []).append(_now)
         if not _room:
             # 本机提示配额用完了。继续走配对意义不大——用户看不到码，
             # 只能干等 60 秒超时，不如立刻回绝，省得占着一条会话。
             audit.record("pair.prompt_limit", peer=h,
-                         detail="60 秒内已弹 %d 次，拒绝新的配对提示"
-                                % PAIR_PROMPT_MAX)
+                         detail="提示配额已满（单设备 %d 次 / 全局 %d 次 / %d 秒）"
+                                % (PAIR_PROMPT_PER_PEER, PAIR_PROMPT_MAX,
+                                   int(PAIR_PROMPT_WINDOW)))
             send_msg(conn, ks.seal(AAD_S2C,
                                    bytes([T_PAIR_DENY]) +
                                    "本机提示太频繁".encode()))
-            raise LinkError("配对提示过于频繁：%d 秒内已弹 %d 次"
-                            % (int(PAIR_PROMPT_WINDOW), PAIR_PROMPT_MAX))
+            raise LinkError("配对提示过于频繁：单设备 %d 次 / 全局 %d 次 / %d 秒"
+                            % (PAIR_PROMPT_PER_PEER, PAIR_PROMPT_MAX,
+                               int(PAIR_PROMPT_WINDOW)))
         pair_nonce = os.urandom(16)
         code = pairing.code_for(h, sk, pair_nonce)
         self._log("新设备请求配对 %s…   配对码 %s   （%d 秒内在控制端输入；"
                   "不输入即拒绝）" % (h[:16], code, int(self.pair_ttl)))
         audit.record("pair.request", peer=h, detail="本机显示配对码")
         if self._on_pair:
-            with self._lock:
-                self._pair_prompt.append(time.time())
             try:
                 self._on_pair(h, code)
             except Exception:
