@@ -641,3 +641,54 @@ v6.1 把配额按设备分桶了，但「全局 10 次」还是个共享闸门�
 | CSV 单元格含换行会拆行 | — | **成立**，已改：`_cell` 对 `\n`/`\r` 也加引号 |
 | `_META` 漏了 `<` | 和注释「重定向一律不许」不一致 | **成立**，已改 |
 | MQTT 敲门包 120 秒内可重放 | 只能造成一次多余建连 | **成立但影响极小**，不改：要动 knock 协议换服务端 nonce，收益是少一次多余建连，不划算。`_seen` 已挡重复 sid |
+
+## v6.2.1：清掉旧分发副本，补上三端取词
+
+完整性问题，不是安全漏洞。
+
+### `dist/` 删掉
+
+`dist/run-linux|windows|android/` 是 v4.5–v5.0 时期的分发副本，最后一次改动是
+`2d04646`（v5.1），之后再没同步过。里面的 `rdlink.py` 1211 行，比现在的 1883 行
+少 672 行；`filex.py` 也还是旧握手。`git clone` 下来会看到四份 `rdlink.py`——
+点进 `dist/run-linux` 直接跑，拿到的是 v4.9 协议，跟 v6.2 连不上，而且没有任何
+提示说这是旧货。
+
+删掉 1.1 MB、64 个 `.py`、3 个旧 zip。历史还在，需要时
+`git show 2d04646:dist/run-linux/rdlink.py`。
+
+### 补上 `memo_win.py` / `memo_droid.py`
+
+`linux/memo_core.py` 的 `grab_words()` 按平台分支 import 这两个模块，但仓库里
+从来没有过这两个文件，调用点也没有 try 兜底——Windows 或 Termux 上跑
+`memo_core.py grab` 直接 `ModuleNotFoundError`。
+
+补的是真实现，不是返回空串的桩：
+
+- `windows/memo_win.py` —— `ctypes` 调 `user32` 的 `OpenClipboard` /
+  `GetClipboardData(CF_UNICODETEXT)` / `GlobalLock`。`argtypes`/`restype` 都设了，
+  否则 64 位下 `HANDLE` 按 int 截断。剪贴板被别的程序占住是常态（输入法、剪贴板
+  管理器都抢），所以重试 5 次、每次隔 20ms 再报错。
+- `android/memo_droid.py` —— `subprocess` 调 `termux-clipboard-get`，超时 5 秒。
+  只削末尾那一个换行，不用 `rstrip`（那会把文本里本来有的空行一起吃掉）。
+
+```
+android 分支实测（Linux 上造了个假的 termux-clipboard-get）：
+  有 termux-api  → grab_words() 返回 'hello from termux'
+  没有           → RuntimeError「找不到 termux-clipboard-get —— 要先 pkg install termux-api」
+
+windows 分支：未实机验证。ctypes.WinDLL 在 Linux 上不存在，代码只过了
+  语法编译 + wintypes 七个符号存在性核对（HWND/BOOL/UINT/HANDLE/HGLOBAL/LPVOID/DWORD）。
+```
+
+`memo_core.py` 留在 `linux/`，没挪进 `core/`：它依赖 `x11screen`（`XClip`），
+而 windows / android 包里本来就不带它。
+
+### 回归
+
+```
+memo_core selftest        通过
+rdlink selftest 有 X      52 帧
+rdlink selftest 无 X      52 帧
+三端依赖闭合              无硬缺口
+```
