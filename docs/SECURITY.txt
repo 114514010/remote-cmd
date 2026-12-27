@@ -579,3 +579,46 @@ MQTT 只换传输通道，不换加密。上面一到十一节全部原样成立
   * 已知遗留：~/.config/remote-cmd/audit.log 里 71 行起的 mac 链是断的。
     那是早期几轮测试直接用真实路径写日志造成的，不是运行期缺陷。清理
     需要人工确认后重建锚点，代码不会自动动用户的历史审计记录。
+
+
+十八、v6.2：第五轮全量审计处置
+
+  * F1 认证后会话槽只借不还（v5.9 引入，本轮最高危）。
+    槽在握手成功后取，归还条件却是「_session 正常返回」。配对阶段任何异常
+    （猜错码、提示配额满、对端挂断、换钥超时、暂停中连入）都抛 LinkError，
+    槽永不归还。实测 8 次挂断后 _slots 8→0，已配对设备也被拒，只能重启。
+    修法：_session 自己管槽（try/finally + _slot_give），_serve_one 不再判断。
+
+  * F2 审计链跨进程写假报篡改。
+    _n_state 是进程内缓存，两个进程写同一份日志时后写的锚点写小，verify()
+    报「锚点被改过」。修法：record() 加 fcntl.flock 排他；缓存之外再记文件
+    字节数，变了就强制重扫。
+
+  * F3 filex 空口令 = 无认证。
+    _resolve_token 不校验非空，_psk("") 是固定常数。实测空 token 文件能 ls
+    沙箱内容。修法：三个分支都加非空校验。
+
+  * F4 配对提示全局上限改成降速不拒绝。
+    单设备维度仍拒绝（明确指向单人在刷），全局维度超限后延后弹窗，
+    代价落在刷的人身上，不连坐其他新设备。
+
+  * F5 filex 五处：
+    - 握手换 SPAKE2。原来是单程 HMAC 挑战应答，被动抓包即得离线口令 oracle。
+      新握手：C→S MAGIC_C‖cpub‖X_spake(68B)，S→C MAGIC_S‖spub‖Y_spake‖tag
+      (100B)，密钥 = HKDF(K_spake‖X25519)。**双端协议不兼容旧版**。
+    - 失败计数：复用 pairing.auth_*（10 次 / 锁 30 秒）。记账点在首次 AEAD
+      解密失败，不是握手——SPAKE2 错口令也能走完握手。
+    - 单条消息上限 MAX_MSG = 1 MB。
+    - put 配额 MAX_PUT（默认 512 MB）+ statvfs 剩余空间检查。
+    - _open_checked：open 后反查 /proc/self/fd/N，闭合 realpath→open 的 TOCTOU。
+
+  * F6 拒绝原因被 RST 吞掉。
+    finally 里先 shutdown(SHUT_WR) 半关、drain 到 EOF、再 close。另外补发
+    一条「本机并发会话已满」的 DENY——槽满时原来连 DENY 都没发。
+
+  * F7 零碎：
+    _slots_held 现在真减（成立）；x25519 全零检查 v4.4 就有（报告看漏）；
+    CSV 换行加引号（成立）；_META 补 <（成立）；MQTT 敲门重放不改（只多一次
+    建连，改协议不划算）。
+
+  * 已知遗留：filex 与旧版不兼容，两端必须一起升级。v4.7–v6.2 都没发 Release。

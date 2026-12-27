@@ -88,21 +88,54 @@ def _last_mac():
 # 并发时两条可能拿到同一个 prev，链就分叉了。以前没锁，只是没人灌得进来。
 _lock = threading.RLock()
 
+# 同一份日志可能被不止一个进程写：serve 主进程、运维脚本、排障时随手
+# `python3 -c "import audit; audit.record(...)"`。threading.RLock 只管本进
+# 程，跨进程等于没有。以前就出过这事：父进程写 5 条、子进程写 1 条、父再
+# 写 1 条，父用的还是自己缓存的 5，于是锚点写 6、文件实际 7 行，verify()
+# 报「条数比锚点多（7 > 6）：锚点文件被改过或被回滚」——正常运维动作被记
+# 成篡改，取证时这条假警报会把真篡改的可信度一起冲掉。
+try:
+    import fcntl as _fcntl
+except ImportError:                 # Windows 没有 fcntl，退化成进程内串行
+    _fcntl = None
+
 # 条数缓存。原来 _write_head 每次都把整个日志数一遍行 —— 那是 O(n)，
 # 每写一条数一遍就是 O(n²)。实测 5 万行时单条 4.48 ms，是空日志的 34 倍；
 # 真实会话 20 MB 日志下 exec 从 192 次/秒掉到 38 次/秒。改成内存计数，
 # 只在首次（或 PATH 变了）时扫一遍。
 _n_state = [None, -1]          # [path, 已知条数]
+# 再记一个「上次见到的字节数」：字节数变了说明别的进程往里追加过，缓存
+# 作废。不这样做的话单条写入仍是 O(1)，但跨进程一写就把锚点写小。
+_size_state = [None, -1]       # [path, 上次见到的字节数]
+
+
+def _rescan():
+    n = 0
+    sz = 0
+    try:
+        with open(PATH, "rb") as f:
+            for ln in f:
+                if ln.strip():
+                    n += 1
+            sz = f.tell()
+    except OSError:
+        pass
+    _n_state[0] = PATH
+    _n_state[1] = n
+    _size_state[0] = PATH
+    _size_state[1] = sz
+    return n
 
 
 def _count_locked():
     if _n_state[0] != PATH:
-        _n_state[0] = PATH
-        n = 0
-        if os.path.exists(PATH):
-            with open(PATH, "rb") as f:
-                n = sum(1 for ln in f if ln.strip())
-        _n_state[1] = n
+        return _rescan()
+    try:
+        sz = os.path.getsize(PATH)
+    except OSError:
+        sz = 0
+    if sz != _size_state[1]:
+        return _rescan()
     return _n_state[1]
 
 
@@ -111,24 +144,45 @@ def record(event, peer="", remote="", **extra):
            "peer": (peer or "")[:16], "remote": remote or ""}
     rec.update({k: v for k, v in extra.items() if v is not None})
     with _lock:
-        n_before = _count_locked()      # 必须在写之前数，写之后再数会把自己算进去
         k = _key()
-        if k:
-            prev = _last_mac()
-            h = _hmac.new(k, (prev + "|").encode("ascii") + _body(rec),
-                          hashlib.sha256).hexdigest()
-            rec["mac"] = h
-        line = json.dumps(rec, ensure_ascii=False, sort_keys=True)
         try:
             fd = os.open(PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
         except OSError:
             return rec
-        n = n_before + 1
-        _n_state[1] = n
-        if k and "mac" in rec:
-            _write_head(rec["mac"], n)
+        try:
+            # 跨进程排他。锁在日志文件本身上，不开旁路的 .lock 文件——
+            # 少一个要清理的东西，也不会出现锁文件和日志不同步。
+            if _fcntl is not None:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_EX)
+                except OSError:
+                    pass
+            # 必须在写之前数，写之后再数会把自己算进去。有了 flock，这
+            # 一步读到的条数就是全世界的真实条数。
+            n_before = _count_locked()
+            if k:
+                prev = _last_mac()
+                rec["mac"] = _hmac.new(k, (prev + "|").encode("ascii") + _body(rec),
+                                       hashlib.sha256).hexdigest()
+            line = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+            os.write(fd, (line + "\n").encode("utf-8"))
+            n = n_before + 1
+            _n_state[1] = n
+            _size_state[1] = os.path.getsize(PATH)
+            if k and "mac" in rec:
+                _write_head(rec["mac"], n)
+        except OSError:
+            pass
+        finally:
+            if _fcntl is not None:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     return rec
 
 
@@ -235,10 +289,15 @@ _FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
 
 def _cell(v):
     """CSV 单元格。detail 里有远端可控内容，以 = + - @ 开头会被 Excel 当公式执行，
-    前面加个单引号把它钉成纯文本。"""
+    前面加个单引号把它钉成纯文本。
+
+    换行也必须进引号：exec 记录的是整条命令，命令里带 \n 时，不加引号就会
+    把一行拆成两行，导出来的 CSV 直接错位。
+    """
     if v is None:
         return ""
     s = str(v)
     if s[:1] in _FORMULA_LEAD:
         s = "'" + s
-    return '"' + s.replace('"', '""') + '"' if ("," in s or '"' in s) else s
+    need = ("," in s or '"' in s or "\n" in s or "\r" in s)
+    return '"' + s.replace('"', '""') + '"' if need else s

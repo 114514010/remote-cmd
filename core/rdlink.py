@@ -443,6 +443,9 @@ class DeskServer:
         # 就能把后面所有正常连接堵在 accept 里，等到握手超时才放行。
         self._lock = threading.RLock()       # 保护 stats / 共享后端
         self._slots = threading.BoundedSemaphore(8)   # 认证后的并发会话上限
+        # 当前占用数。以前只在 _slot_ready 里 +1、永远不减，还被当成
+        # 「当前占用」展示过——那是错的，它只会一路涨。现在归还处同步减 1。
+        self._slots_held = 0
         # 认证前的那一道闸。和 _slots 分开是必须的：哑连接（只 connect 不发
         # 一个字节）能占到握手超时才被清掉，如果它占的是会话槽，8 条就够把
         # 8 个槽全占死，合法的人连握手都进不来——实测正是这样。现在哑连接
@@ -757,40 +760,58 @@ class DeskServer:
             self._pre.pop(id(conn), None)
 
     def _serve_one(self, conn, addr, stop, rmt, t_start, sdelay=0.0, pre_ip=""):
-        """一个会话一个线程跑完整个生命周期，最后一定归还两层槽位。"""
+        """一个会话一个线程跑完整个生命周期，最后一定归还认证前的槽位。
+
+        会话槽不在这里管：_session 自己拿的自己还（见 _slot_give）。
+        以前判断「_session 正常返回了没有」来决定要不要 release，配对阶段
+        一失败就永远不还，8 次之后整个服务拒连。
+        """
         import audit
-        got_slot = False
+        said_why = False
         try:
             if sdelay > 0:
                 # 软降速只拖这一条连接自己。以前是在 accept 循环里 sleep，
                 # 一个人把口令猜错几十次，所有新连接一起陪睡。
                 time.sleep(sdelay)
             self._session(conn, addr, stop, self._slot_ready)
-            got_slot = True
             audit.record("session.end", remote=rmt,
                          duration=round(time.time() - t_start, 1))
         except (LinkError, OSError, ValueError) as e:
             with self._lock:
                 self.stats["denied"] += 1
+            said_why = True
             audit.record("session.deny", remote=rmt,
                          detail=str(e)[:120],
                          duration=round(time.time() - t_start, 1))
             self._log("会话结束：%s" % e)
         finally:
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-            try:
-                conn.close()
-            except Exception:
-                pass
+            self._close_politely(conn, drain=said_why)
             self._pre_give(conn)
-            if got_slot:
-                try:
-                    self._slots.release()
-                except ValueError:
+
+    @staticmethod
+    def _close_politely(conn, drain=False, timeout=0.5):
+        """半关再关，让最后那条 DENY 真的送到对端。
+
+        原来是 shutdown(SHUT_RDWR) 紧接着 close：对端还有没读走的入站数据
+        时内核回 RST，排在发送队列里的「本机提示太频繁」「并发会话已满」
+        「配对已临时锁定」全被丢掉，客户端只看得到「对端断开」——三种完全
+        不同的拒绝原因退化成同一句话，出问题时没法判断是被哪道闸拦的。
+        """
+        try:
+            conn.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+        if drain:
+            try:
+                conn.settimeout(timeout)
+                while conn.recv(4096):
                     pass
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     def _slot_ready(self):
         """握手成功后的回调：这时候才发会话槽。
@@ -800,8 +821,24 @@ class DeskServer:
         """
         if not self._slots.acquire(blocking=False):
             return False
-        self._slots_held = getattr(self, "_slots_held", 0) + 1
+        with self._lock:
+            self._slots_held += 1
         return True
+
+    def _slot_give(self):
+        """归还会话槽。必须和 _slot_ready 成对，由 _session 的 finally 兜住。
+
+        以前只在 _session 正常返回后才归还：配对阶段任何一处抛异常（猜错码、
+        提示配额满、对端拿到码就挂断、换钥超时、暂停中连入），槽就永远回不
+        来。8 次之后 _slots 归零，连已配对设备都进不来，只能重启进程。
+        """
+        try:
+            self._slots.release()
+        except ValueError:
+            pass
+        with self._lock:
+            if self._slots_held > 0:
+                self._slots_held -= 1
 
     # ------------------------------------------------------------ 配对（M1）
     def _recv1(self, conn, kc, want, timeout=70.0, pending=()):
@@ -875,23 +912,31 @@ class DeskServer:
             self._pair_prompt = {k: v for k, v in self._pair_prompt.items() if v}
             _total = sum(len(v) for v in self._pair_prompt.values())
             _mine = len(self._pair_prompt.get(h, []))
-            _room = (_mine < PAIR_PROMPT_PER_PEER and
-                     _total < PAIR_PROMPT_MAX)
+            # 只有「同一台设备」这一维才用来拒绝：它明确指向一个人在刷。
+            _room = _mine < PAIR_PROMPT_PER_PEER
             if _room:
                 self._pair_prompt.setdefault(h, []).append(_now)
         if not _room:
-            # 本机提示配额用完了。继续走配对意义不大——用户看不到码，
-            # 只能干等 60 秒超时，不如立刻回绝，省得占着一条会话。
+            # 同一台设备 60 秒内第二次要码：拒绝。这台机器看不到第二个码，
+            # 继续走也只是干等超时。
             audit.record("pair.prompt_limit", peer=h,
-                         detail="提示配额已满（单设备 %d 次 / 全局 %d 次 / %d 秒）"
-                                % (PAIR_PROMPT_PER_PEER, PAIR_PROMPT_MAX,
+                         detail="同一设备提示过频（%d 次 / %d 秒）"
+                                % (PAIR_PROMPT_PER_PEER,
                                    int(PAIR_PROMPT_WINDOW)))
             send_msg(conn, ks.seal(AAD_S2C,
                                    bytes([T_PAIR_DENY]) +
                                    "本机提示太频繁".encode()))
-            raise LinkError("配对提示过于频繁：单设备 %d 次 / 全局 %d 次 / %d 秒"
-                            % (PAIR_PROMPT_PER_PEER, PAIR_PROMPT_MAX,
-                               int(PAIR_PROMPT_WINDOW)))
+            raise LinkError("配对提示过于频繁：同一设备 %d 次 / %d 秒"
+                            % (PAIR_PROMPT_PER_PEER, int(PAIR_PROMPT_WINDOW)))
+        if _total >= PAIR_PROMPT_MAX:
+            # 全局这一维只用来降速，不拒绝。以前它是个共享闸门：一个人用
+            # 不同密钥连发 10 次，60 秒内所有新设备一律被拒——包括真正
+            # 拿着码的那台。窗口内总数超了，说明有人在刷，那就把弹窗节奏
+            # 放缓，代价落在他自己身上，别人不受影响。
+            delay = min(5.0, 1.0 + (_total - PAIR_PROMPT_MAX) * 0.5)
+            self._log("提示总次数已超全局参考值（%d 次 / %ds），本条延后 %.1fs"
+                      % (_total, int(PAIR_PROMPT_WINDOW), delay))
+            time.sleep(delay)
         pair_nonce = os.urandom(16)
         code = pairing.code_for(h, sk, pair_nonce)
         self._log("新设备请求配对 %s…   配对码 %s   （%d 秒内在控制端输入；"
@@ -968,28 +1013,41 @@ class DeskServer:
         if isinstance(addr[1], int):
             pairing.auth_ok(addr[0])
         if not slot_ready():
+            # 连 DENY 都要发一条：不然客户端只看到「对端断开」，分不清是
+            # 口令错、配对被拒还是服务端满了。这时候握手已经完成，有密钥。
+            try:
+                send_msg(conn, ks.seal(AAD_S2C,
+                                       bytes([T_PAIR_DENY])
+                                       + "本机并发会话已满".encode()))
+            except Exception:
+                pass
             raise LinkError("并发会话已满（认证后仍无空位）")
 
-        with self._lock:
-            self._sid_seq += 1
-            sid = "s%d" % self._sid_seq
-        self._arb.register(sid)
-        screen = self.screen
-        own_screen = False
-        if self._screen_in is None and x11screen is not None:
-            screen, self.backend = self._new_screen()   # 独立实例，prev 不串
-            own_screen = True
+        # 从这里起这个会话已经占着槽了，不管下面怎么退出都要还回去。
+        # 少了这层 finally，配对阶段任何一处抛异常都会把槽永久吃掉。
         try:
-            return self._run_session(conn, addr, stop, kc, ks, pending, sid, screen)
-        finally:
-            self._arb.unregister(sid)
             with self._lock:
-                self._exec_buckets.pop(sid, None)
-            if own_screen:
-                try:
-                    screen.close()
-                except Exception:
-                    pass
+                self._sid_seq += 1
+                sid = "s%d" % self._sid_seq
+            self._arb.register(sid)
+            screen = self.screen
+            own_screen = False
+            if self._screen_in is None and x11screen is not None:
+                screen, self.backend = self._new_screen()   # 独立实例，prev 不串
+                own_screen = True
+            try:
+                return self._run_session(conn, addr, stop, kc, ks, pending, sid, screen)
+            finally:
+                self._arb.unregister(sid)
+                with self._lock:
+                    self._exec_buckets.pop(sid, None)
+                if own_screen:
+                    try:
+                        screen.close()
+                    except Exception:
+                        pass
+        finally:
+            self._slot_give()
 
     def _run_session(self, conn, addr, stop, kc, ks, pending, sid, screen):
         self._log("握手完成，会话密钥已协商（SRC 盐 + 口令混合 + 双向密钥）")
