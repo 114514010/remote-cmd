@@ -692,3 +692,41 @@ rdlink selftest 有 X      52 帧
 rdlink selftest 无 X      52 帧
 三端依赖闭合              无硬缺口
 ```
+
+## v6.2.2：后台模式下日志不再被丢进 /dev/null
+
+`_daemonize()` 把 fd 0/1/2 全部 `dup2` 到 `/dev/null`。于是 `--daemon` 起来之后
+`_log()` 打的每一个字都进了黑洞——连入、握手、配对、exec 请求、拒绝原因，一条不留。
+
+外面再 `nohup ... > server.log` 也没用：shell 先把 stdout 接到文件，进程随后自己
+又把 fd 换成 `/dev/null`，把你设的重定向盖掉。
+
+改法三处，都在 `core/rdlink.py`：
+
+1. `_daemonize(log_path=None)` —— 给了路径就把 stdout/stderr 追加到它（`0o600`），
+   stdin 仍指 `/dev/null`（指日志文件的话，任何读 stdin 都会读回自己的输出）。
+2. `--log-file PATH` —— 新参数；不传时 daemon 模式默认写
+   `~/.config/remote-cmd/server.log`（跟 `audit.log` 同目录）。
+3. `_log()` 每行前面加 `[HH:MM:SS]`。
+
+启动时会直接把路径打出来：
+
+```
+[remote-cmd] 日志写 /home/user/.config/remote-cmd/server.log
+[remote-cmd]   跟日志：tail -f /home/user/.config/remote-cmd/server.log
+```
+
+实测，`--daemon --exec allow` 起来连一次、发两条命令，日志文件里是这样：
+
+```
+[20:32:20] [desk-srv] 监听 127.0.0.1:7913  1920x1080  fps=8.0 quality=light  抓屏=XShm
+[20:32:23] [desk-srv] 连入 127.0.0.1:34836，开始握手
+[20:32:23] [desk-srv] 握手完成，会话密钥已协商（SRC 盐 + 口令混合 + 双向密钥）
+[20:32:23] [desk-srv] 配对复核通过：已授权设备 8b0985a01d6aa587…
+[20:32:24] [desk-srv] 换钥完成：会话密钥已绑定双方设备长期密钥
+[20:32:24] [desk-srv] exec 请求 'ls /tmp' → run
+[20:32:24] [desk-srv] exec 请求 'rm -rf /tmp/x' → run
+[20:32:24] [desk-srv] 对端关闭
+```
+
+前台 `--foreground` 没动：没经过 `dup2`，终端照常能看到，shell 重定向也有效。

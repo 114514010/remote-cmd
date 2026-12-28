@@ -472,7 +472,7 @@ class DeskServer:
 
     def _log(self, *a):
         if self.verbose:
-            print("[desk-srv]", *a, flush=True)
+            print("[%s] [desk-srv]" % time.strftime("%H:%M:%S"), *a, flush=True)
 
     def _new_screen(self):
         """给一个会话开独立的抓屏实例。
@@ -1627,8 +1627,23 @@ def _resolve_token(a, ap):
     return t
 
 
-def _daemonize():
-    """转后台。父进程直接消失（终端立刻还回去），只剩脱离会话的后台进程继续跑。"""
+def _default_log_path():
+    """daemon 模式的默认日志：跟 audit.log 放一起。"""
+    d = pairing.cfg_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    return os.path.join(d, "server.log")
+
+
+def _daemonize(log_path=None):
+    """转后台。父进程直接消失（终端立刻还回去），只剩脱离会话的后台进程继续跑。
+
+    log_path 为空时按老样子把 0/1/2 全指 /dev/null——那就一个字都不剩，事后
+    出了什么事都查不到。给了 log_path 就把 stdout/stderr 追加到它；stdin 仍然
+    指 /dev/null（指日志文件的话，任何读 stdin 都会读到自己的输出）。
+    """
     sys.stdout.flush()
     sys.stderr.flush()
     if sys.platform.startswith("win"):
@@ -1638,9 +1653,12 @@ def _daemonize():
         fl = 0
         for n in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP"):
             fl |= int(getattr(subprocess, n, 0))
+        redir = subprocess.DEVNULL
+        if log_path:
+            redir = open(log_path, "ab", buffering=0)   # 子进程自己写，父进程不保留
         subprocess.Popen([sys.executable] + argv, creationflags=fl,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, close_fds=True)
+                         stdin=subprocess.DEVNULL, stdout=redir,
+                         stderr=redir, close_fds=True)
         os._exit(0)
 
     if os.fork() > 0:
@@ -1648,11 +1666,18 @@ def _daemonize():
     os.setsid()                 # 脱离控制终端
     if os.fork() > 0:
         os._exit(0)             # 第二次 fork：永远拿不到终端
-    fd = os.open(os.devnull, os.O_RDWR)
-    for i in (0, 1, 2):
-        os.dup2(fd, i)
-    if fd > 2:
-        os.close(fd)
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    if devnull > 2:
+        os.close(devnull)
+    if log_path:
+        out = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    else:
+        out = os.open(os.devnull, os.O_WRONLY)
+    for i in (1, 2):
+        os.dup2(out, i)
+    if out > 2:
+        os.close(out)
 
 
 def serve(a):
@@ -1681,10 +1706,13 @@ def serve(a):
 
     if mode == "daemon":
         n_deny = len(execgate.load_patterns())
+        logf = a.log_file or _default_log_path()
         print("[remote-cmd] 转后台跑。端口 %d，exec=%s，危险清单 %d 条（%s）"
               % (a.port, policy, n_deny, execgate.config_path()))
+        print("[remote-cmd] 日志写 %s" % logf)
+        print("[remote-cmd]   跟日志：tail -f %s" % logf)
         print("[remote-cmd] 终端还给你。要停：点托盘停止，或 kill 这个进程")
-        _daemonize()
+        _daemonize(logf)
 
     # 必须看得见（v4.5 硬约束）：托盘 / toast。放在 daemon 化之后，pid 才是真的
     rc = notice.gate(a.port, a.notice, os.getpid())
@@ -1752,6 +1780,8 @@ def main():
                          "防系统 CA 被误签或中间设备塞自签根")
     s1.add_argument("--no-harden", action="store_true",
                     help="关掉进程自保（禁 core dump / 禁 ptrace）。只有要 gdb 查现场时才用")
+    s1.add_argument("--log-file", default="",
+                    help="daemon 模式下 stdout/stderr 写哪儿，默认 ~/.config/remote-cmd/server.log")
     s1.add_argument("--port", type=int, default=7901)
     s1.add_argument("--bind", default="127.0.0.1")
     s1.add_argument("--token", default="")
